@@ -205,7 +205,7 @@ class CommandShapeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapter.build_blueforst_command("courses")
 
-    def test_educoder_sms_login_type_is_6_and_submit_blocked_in_p0(self):
+    def test_educoder_sms_login_type_is_6_and_submit_shape_in_p1(self):
         self.assertEqual(adapter.SMS_LOGIN_TYPE, 6)
         self.assertEqual(
             adapter.build_educoder_command("sms-login-send", phone="13800000000"),
@@ -215,8 +215,14 @@ class CommandShapeTests(unittest.TestCase):
             adapter.build_educoder_command(
                 "homeworks", course_id="46CXUWNA"),
             ["educoder", "homeworks", "--course", "46CXUWNA", "--json"])
-        with self.assertRaises(NotImplementedError):
-            adapter.build_educoder_command("submit")
+        # P1 unblocks the submit command shape; execution still needs
+        # an injected verified source (see test_educoder_submit.py).
+        self.assertEqual(
+            adapter.build_educoder_command(
+                "submit", course_id="46CXUWNA", homework_id="4280843",
+                file="/tmp/fixture.py"),
+            ["educoder", "submit", "--course", "46CXUWNA",
+             "--homework", "4280843", "--file", "/tmp/fixture.py", "--json"])
 
 
 class SafetyTests(unittest.TestCase):

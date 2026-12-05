@@ -1,6 +1,6 @@
 # 当前状态
 
-最近一次服务器验收日期为 2026-12-05；本地 P0 第一轮迭代日期为 2026-12-06（未推 GitHub）。
+最近一次服务器验收日期为 2026-12-05；本地 P0 第一轮迭代日期为 2026-12-06（已推 GitHub，PR #2 未合并）；本地 P1 第二轮迭代日期为 2026-12-06（待推）。
 
 | 模块 | 已核实情况 |
 | --- | --- |
@@ -13,6 +13,7 @@
 | GitHub 自动检查 | PR 回归工作流已在 GitHub Actions 跑通，执行七项无需服务器或模型凭据的测试 |
 | 短信登录 | 已接入腾讯云协议，测试发送器验证了验证码生命周期。实际发送待配置具有权限的短信应用 |
 | 头歌只读适配器（P0） | 本地骨架已加：`app/educoder_adapter.py` 四个只读接口、`calculate_selection`、`compare_readbacks`、日志脱敏；`/api/view` 返回头歌三级清单；勾选 UI 只做展示和选择计算，不入队、不执行、不提交。测试用替身数据，不碰真实账号 |
+| 头歌单关提交（P1） | 本地已加：`submit_single_task` / `submit_choices`（满分/待评审/迟交登记 0 拒绝，轮询 2 秒×30 秒，超时报 unknown 不重交，重试上限 2 次）、`educoder_receipts` 回执表、`/api/educoder/preview`、`/api/educoder/submit`（满分/被挡 409）、单关执行按钮；`docs/BLUEFORST_INTEGRATION.md` 和 `app/blueforst_bridge.py`（对照表和映射，0.2.10 / ea777ee）。测试用替身数据，不碰真实账号；本地回归 51 项全过 |
 | 头歌与 PTA | 平台账号未连接。平台授权由项目所有者完成，两平台分别验收 |
 | 正式网址 | 正式 HTTPS、公网手机和电脑访问仍待验收 |
 

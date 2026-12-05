@@ -15,8 +15,8 @@
 - 面板层：本仓库 `touge-website-automation`（Python pilot，13089/13090），协作者登录、作业清单三级勾选、额度、去重、取消、回执。面板任务映射成 blueforst 的队列任务（一键通关 / 单题分配），不搞两套队列各跑各的。
 - 对照和兜底：Python 的 `educoder-cli`（签名、vm-exec SSH、浏览器 VM 终端、代码库变体、模拟真人节奏），只读核对时与 blueforst 的读回做对照；两边对不上时以平台读回为准，先报差异，不自动纠正。
 - 授权：blueforst 自编部分 MIT，EduCoder 协议参考的也是 MIT 的 educoder-cli，借鉴保留出处和 NOTICE（见 [第三方许可](THIRD_PARTY_NOTICES.md) 和 `licenses/dsh-toolkit-MIT.txt`）。
-- 不照搬的三处，按 Muse 规则来：待评审 `pending_review` 不算完成（要交完复核登记分）；默认重试 12 次太高，P0 不重试，重试上限在 P1 按模拟真人节奏定；图像题实测只传文本失败，必须传图附件（前 16 张）。
-- P0 只做只读加骨架，不做提交。提交、批量、权限、定时在 P1/P2，服务器 DSH 联调和外部验收在 P3。真实账号默认关闭，隔离验收（替身模型 + 凭据隔离补丁 + smoke）通过后才开，真实账号用单独实例、单独卷、单独回环端口，不和试点混在一起。
+- 不照搬的三处，按 Muse 规则来：待评审 `pending_review` 不算完成（要交完复核登记分）；默认重试 12 次太高，P1 已定死单关提交最多 2 次尝试（重交 1 次）；图像题实测只传文本失败，必须传图附件（前 16 张）。
+- P0 只做只读加骨架，不做提交。单关提交在 P1，批量、权限、定时在 P2，服务器 DSH 联调和外部验收在 P3。真实账号默认关闭，隔离验收（替身模型 + 凭据隔离补丁 + smoke）通过后才开，真实账号用单独实例、单独卷、单独回环端口，不和试点混在一起。
 
 ## P0 第一轮迭代（2026-12-06，只读 + 骨架）
 
@@ -25,6 +25,14 @@
 - `app/index.html` 加了头歌作业清单勾选 UI：整门全选、单项全选、单关勾选、反选、清空；选完先算关数、额度、已满跳过。本轮只做到清单展示和选择计算，不入队、不执行。
 - 隔离和安全先行：每账号独立登录态目录、独立浏览器 profile ID 写进登记表，共享默认 profile 拒绝登记；站点身份和头歌账号分开；密码、验证码、cookie 绝不写进仓库和日志。
 - 测试：`tests/test_educoder_adapter.py`，只读测试用替身数据，不碰真实账号；`python -B -m unittest discover -s tests -v` 全过才算本轮完。
+
+## P1 第二轮迭代（2026-12-06，单关提交）
+
+- `app/educoder_adapter.py` 加 `submit_single_task` / `submit_choices`：先重读任务，满分、待评审、迟交登记 0 直接拒绝（不提交、不扣额度）；代码题 save_code + game_build，每 2 秒轮询 read_score 最长 30 秒，超时重读一次报 unknown、绝不悄悄重交；选择题 `choose_build` 返回 -1 不代表没交上，以重读分数为准；瞬时失败最多重交 1 次（总共 2 次尝试），绝不照搬 blueforst 的 12 次；回执由重读分数定，内容分和登记分分开记。
+- `app/pilot.py` 加 `educoder_receipts` 回执表、`educoder_preview`（服务端选择计算，不信任客户端分数）、`submit_educoder_task`（校验平台账号归属）、`/api/educoder/preview` 和 `/api/educoder/submit`（满分/被挡返回 409）。提交来源由部署注入，`None` 时提交不可用。`grade()` 自有题评分器、去重、额度、取消逻辑未动；提交接口的请求体上限只对本入口放宽到 70KB，其余入口仍是 2KB。
+- `app/index.html`：可执行关卡行加“执行这关”按钮，点后 confirm 确认再提交，回执显示旧分到新分、内容分、登记分；代码框目前人工粘贴只用于测试，P3 起由 DSH 生成。
+- 融合加深：新增 `docs/BLUEFORST_INTEGRATION.md`（对照表：面板概念对应 blueforst 的真实文件和接口，版本 0.2.10、提交 ea777ee、MIT 出处，三处不照搬，P2/P3 后续章节）和 `app/blueforst_bridge.py`（纯标准库，只拼不跑：14 条 CLI 命令形态、`panel_task_to_queue_task` 映射、`STATUS_MAP` 状态表，`pending_review` 定死为 blocked、`full` 定死为 skipped；`QUEUE_FILES` 是 `accounts.sqlite` / `queue.sqlite`）。真正的 queue.sqlite 对接在 P2，SessionController 在 P3。
+- 测试：新增 `tests/test_educoder_submit.py`（16 项）和 `tests/test_blueforst_bridge.py`（12 项），替身数据，不碰真实账号；本地回归 51 项全过。
 
 ## 执行顺序
 
