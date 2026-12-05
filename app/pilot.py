@@ -23,6 +23,8 @@ from urllib.parse import urlsplit
 
 from sms import TencentSms
 
+import educoder_adapter
+
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / 'runtime/node_modules'
 MODEL_CONFIG = ROOT / 'opencode-go.yml'
@@ -220,6 +222,11 @@ class Pilot:
         self.worker_lock = threading.Lock()
         self.control_lock = threading.Lock()
         self.running = {}
+        # P0 read-only Educoder catalog, kept in memory only. No live
+        # source is configured here; a verified source sets it via
+        # set_educoder_catalog. Nothing in this store holds a password,
+        # SMS code or cookie.
+        self.educoder_catalogs = {}
         with closing(self.connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS invites (
@@ -234,6 +241,14 @@ class Pilot:
                     started_at TEXT NOT NULL, ended_at TEXT, dsh_session TEXT,
                     passed INTEGER, source_hash TEXT, error TEXT,
                     loaded_model TEXT NOT NULL, reasoning TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS platform_accounts (
+                    owner TEXT NOT NULL, platform_account_id TEXT NOT NULL,
+                    browser_profile_id TEXT NOT NULL, login_state_dir TEXT NOT NULL,
+                    student_id TEXT, user_id INTEGER,
+                    verified INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (owner, platform_account_id),
+                    UNIQUE (browser_profile_id)
                 );
                 CREATE TABLE IF NOT EXISTS members (
                     owner TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'collaborator',
@@ -345,6 +360,64 @@ class Pilot:
         with closing(self.connect()) as db:
             return dict(db.execute('SELECT owner,role,quota,password_hash IS NOT NULL AS has_password '
                                    'FROM members WHERE owner=?', (owner,)).fetchone())
+
+    def register_platform_account(self, owner, platform_account_id,
+                                  browser_profile_id, login_state_dir,
+                                  student_id=None, user_id=None):
+        """Register one platform account for a site identity (P0).
+
+        Site identity and platform account stay separate. The browser
+        profile must be a per-account profile; the shared default
+        profile is rejected by educoder_adapter, and the profile id is
+        unique across accounts so two accounts can never share one.
+        """
+        record = educoder_adapter.build_platform_account_record(
+            owner, platform_account_id, browser_profile_id, login_state_dir,
+            student_id=student_id, user_id=user_id)
+        with closing(self.connect()) as db, db:
+            db.execute(
+                'INSERT INTO platform_accounts '
+                '(owner,platform_account_id,browser_profile_id,login_state_dir,'
+                'student_id,user_id,verified) VALUES (?,?,?,?,?,?,0) '
+                'ON CONFLICT(owner,platform_account_id) DO UPDATE SET '
+                'browser_profile_id=excluded.browser_profile_id,'
+                'login_state_dir=excluded.login_state_dir,'
+                'student_id=excluded.student_id,user_id=excluded.user_id',
+                (record['owner'], record['platform_account_id'],
+                 record['browser_profile_id'], record['login_state_dir'],
+                 record['student_id'], record['user_id']))
+        return record
+
+    def platform_accounts(self, owner):
+        with closing(self.connect()) as db:
+            return [dict(row) for row in db.execute(
+                'SELECT owner,platform_account_id,browser_profile_id,'
+                'login_state_dir,student_id,user_id,verified '
+                'FROM platform_accounts WHERE owner=? ORDER BY platform_account_id',
+                (owner,)).fetchall()]
+
+    def set_educoder_catalog(self, owner, courses):
+        """Set the read-only catalog for one site identity (P0).
+
+        ``courses`` is a courses -> homeworks -> tasks list as used by
+        educoder_adapter.calculate_selection. It is validated by
+        flattening it; no enqueue or execution happens here.
+        """
+        if not isinstance(courses, list):
+            raise ValueError('courses must be a list')
+        educoder_adapter.flatten_tasks(courses)
+        self.educoder_catalogs[owner] = courses
+
+    def educoder_catalog(self, owner):
+        return self.educoder_catalogs.get(owner, [])
+
+    def educoder_view(self, owner):
+        courses = self.educoder_catalog(owner)
+        return {
+            'state': '已连接（只读）' if courses else '未连接',
+            'courses': courses,
+            'accounts': self.platform_accounts(owner),
+        }
 
     def sms_code(self, phone, code):
         return hmac.digest(self.sms_secret, (phone + ':' + code).encode(), 'sha256').hex()
@@ -561,6 +634,10 @@ class Handler(BaseHTTPRequestHandler):
                     for key, item in EXERCISES.items()
                 ],
                 'platforms': [{'name': '头歌', 'state': '未连接'}, {'name': 'PTA', 'state': '未连接'}],
+                # P0: read-only Educoder catalog (courses -> homeworks ->
+                # tasks, with old score / status / deadline). Selection
+                # math is client-side this round; no enqueue, no execution.
+                'educoder': pilot.educoder_view(owner),
             })
         job_path = re.fullmatch(r'/api/jobs/([a-f0-9]{32})', self.path)
         if job_path:
