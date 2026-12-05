@@ -9,6 +9,23 @@
 - 头歌网页和数据主机从服务器可达，现有适配器只读模式的两项测试通过。平台对本项目的接入授权尚无证据。现阶段继续建设面板和运行边界，得到平台授权后再接真实数据。正式域名不挡私有验收。
 - 自有题走独立 DSH 和实际测试。头歌、PTA 未连接的账号显示「未连接」。历史模拟结果留在验收记录中。
 
+## 结合版分工（2026-12-06，P0 第一轮迭代）
+
+- 执行层：blueforst/dsh-toolkit-educoder 的 DSH 插件 `@forst/dsh-educoder` 0.2.10（JavaScript，Node ≥ 24.9，DSH 0.2.2-alpha.2 已验证）加自愈 CLI `./cli/educoder.mjs`（`accounts` / `courses` / `homeworks` / `inspect` 等，带 `.baseline` 基线）。不从零重写协议。
+- 面板层：本仓库 `touge-website-automation`（Python pilot，13089/13090），协作者登录、作业清单三级勾选、额度、去重、取消、回执。面板任务映射成 blueforst 的队列任务（一键通关 / 单题分配），不搞两套队列各跑各的。
+- 对照和兜底：Python 的 `educoder-cli`（签名、vm-exec SSH、浏览器 VM 终端、代码库变体、模拟真人节奏），只读核对时与 blueforst 的读回做对照；两边对不上时以平台读回为准，先报差异，不自动纠正。
+- 授权：blueforst 自编部分 MIT，EduCoder 协议参考的也是 MIT 的 educoder-cli，借鉴保留出处和 NOTICE（见 [第三方许可](THIRD_PARTY_NOTICES.md) 和 `licenses/dsh-toolkit-MIT.txt`）。
+- 不照搬的三处，按 Muse 规则来：待评审 `pending_review` 不算完成（要交完复核登记分）；默认重试 12 次太高，P0 不重试，重试上限在 P1 按模拟真人节奏定；图像题实测只传文本失败，必须传图附件（前 16 张）。
+- P0 只做只读加骨架，不做提交。提交、批量、权限、定时在 P1/P2，服务器 DSH 联调和外部验收在 P3。真实账号默认关闭，隔离验收（替身模型 + 凭据隔离补丁 + smoke）通过后才开，真实账号用单独实例、单独卷、单独回环端口，不和试点混在一起。
+
+## P0 第一轮迭代（2026-12-06，只读 + 骨架）
+
+- 新增 `app/educoder_adapter.py`：`list_courses` / `list_homeworks` / `get_task` / `get_score` 四个只读接口，`calculate_selection`（已满跳过、不扣额度）、`compare_readbacks`（两边读回对不上先报差异）、`sanitize_log`（密码、验证码、cookie 脱敏）。没有提交接口，`submit` 在本轮明确不可用。
+- `app/pilot.py` 只加了头歌只读目录和平台账号登记表，未动 `grade()` 自有题评分器、去重、额度、取消逻辑。`/api/view` 返回里加了 `educoder` 字段：课程 → 作业 → 关卡三级，带旧分、状态、截止时间。
+- `app/index.html` 加了头歌作业清单勾选 UI：整门全选、单项全选、单关勾选、反选、清空；选完先算关数、额度、已满跳过。本轮只做到清单展示和选择计算，不入队、不执行。
+- 隔离和安全先行：每账号独立登录态目录、独立浏览器 profile ID 写进登记表，共享默认 profile 拒绝登记；站点身份和头歌账号分开；密码、验证码、cookie 绝不写进仓库和日志。
+- 测试：`tests/test_educoder_adapter.py`，只读测试用替身数据，不碰真实账号；`python -B -m unittest discover -s tests -v` 全过才算本轮完。
+
 ## 执行顺序
 
 | 阶段 | 实施内容 | 验收证据 |

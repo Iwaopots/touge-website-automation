@@ -79,6 +79,17 @@
       <button id="run-all" type="button">批量运行未发起作业</button>
     </section>
     <section>
+      <h2>头歌作业清单（只读 · P0）</h2>
+      <p id="educoder-state" class="muted">未连接</p>
+      <div id="educoder-catalog"></div>
+      <p id="educoder-summary" class="muted"></p>
+      <div>
+        <button id="educoder-invert" type="button">反选</button>
+        <button id="educoder-clear" type="button">清空</button>
+      </div>
+      <p class="muted">本轮只做清单展示和选择计算，不入队、不执行；已满的关自动跳过、不扣额度；待评审、迟交登记 0 的关先标出来，等复核。确认入队在 P1 开放。</p>
+    </section>
+    <section>
       <h2>我的任务</h2>
       <div id="jobs"></div>
     </section>
@@ -109,6 +120,113 @@ let submitting = false;
 let jobs = [];
 let exercises = [];
 let refreshId = 0;
+let educoderCourses = [];
+let educoderSelected = new Set();
+const educoderStatusLabels = {
+  unstarted: '未做', partial: '部分', full: '已满',
+  pending_review: '待评审（需复核）', late_registered_zero: '内容满分 / 登记 0（需老师处理）'
+};
+function educoderTasks() {
+  const tasks = [];
+  for (const course of educoderCourses) {
+    for (const homework of course.homeworks || []) {
+      for (const task of homework.tasks || []) tasks.push(task);
+    }
+  }
+  return tasks;
+}
+function educoderSummary() {
+  const tasks = educoderTasks();
+  const selected = tasks.filter(task => educoderSelected.has(task.task_id));
+  const executable = selected.filter(task => ['unstarted', 'partial'].includes(task.status));
+  const skippedFull = tasks.filter(task => task.status === 'full');
+  const blocked = tasks.filter(task => ['pending_review', 'late_registered_zero'].includes(task.status));
+  const deadlines = executable.map(task => task.deadline).filter(Boolean).sort();
+  return {selected: selected.length, executable: executable.length,
+    skippedFull: skippedFull.length, blocked,
+    quota: executable.length, earliest: deadlines[0] || ''};
+}
+function renderEducoder() {
+  const catalog = byId('educoder-catalog');
+  catalog.replaceChildren();
+  for (const course of educoderCourses) {
+    const courseTasks = (course.homeworks || []).flatMap(homework => homework.tasks || []);
+    const courseExecutable = courseTasks.filter(task => ['unstarted', 'partial'].includes(task.status));
+    const courseSelected = courseExecutable.filter(task => educoderSelected.has(task.task_id));
+    const courseBox = document.createElement('div');
+    const courseHead = document.createElement('p');
+    const courseCheck = document.createElement('input');
+    courseCheck.type = 'checkbox';
+    courseCheck.checked = courseExecutable.length > 0 && courseSelected.length === courseExecutable.length;
+    courseCheck.indeterminate = courseSelected.length > 0 && courseSelected.length < courseExecutable.length;
+    courseCheck.onchange = () => {
+      if (courseCheck.checked) courseExecutable.forEach(task => educoderSelected.add(task.task_id));
+      else courseExecutable.forEach(task => educoderSelected.delete(task.task_id));
+      renderEducoder();
+    };
+    const courseName = document.createElement('strong');
+    courseName.textContent = ' ' + course.name + ' · 整门全选';
+    courseHead.append(courseCheck, courseName);
+    courseBox.append(courseHead);
+    for (const homework of course.homeworks || []) {
+      const hwExecutable = (homework.tasks || []).filter(task => ['unstarted', 'partial'].includes(task.status));
+      const hwSelected = hwExecutable.filter(task => educoderSelected.has(task.task_id));
+      const hwHead = document.createElement('p');
+      const hwCheck = document.createElement('input');
+      hwCheck.type = 'checkbox';
+      hwCheck.checked = hwExecutable.length > 0 && hwSelected.length === hwExecutable.length;
+      hwCheck.indeterminate = hwSelected.length > 0 && hwSelected.length < hwExecutable.length;
+      hwCheck.onchange = () => {
+        if (hwCheck.checked) hwExecutable.forEach(task => educoderSelected.add(task.task_id));
+        else hwExecutable.forEach(task => educoderSelected.delete(task.task_id));
+        renderEducoder();
+      };
+      const hwName = document.createElement('span');
+      hwName.textContent = ' ' + homework.name + ' · 单项全选' +
+        (homework.end_time ? ' · 截止 ' + new Date(homework.end_time).toLocaleString('zh-CN') : '');
+      hwHead.append(hwCheck, hwName);
+      courseBox.append(hwHead);
+      for (const task of homework.tasks || []) {
+        const row = document.createElement('p');
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.checked = educoderSelected.has(task.task_id);
+        check.disabled = !['unstarted', 'partial'].includes(task.status);
+        check.onchange = () => {
+          if (check.checked) educoderSelected.add(task.task_id);
+          else educoderSelected.delete(task.task_id);
+          renderEducoder();
+        };
+        const label = document.createElement('span');
+        label.textContent = ' ' + (task.title || task.task_id) + ' · ' +
+          task.old_score + '/' + task.max_score + ' · ' +
+          (educoderStatusLabels[task.status] || task.status) +
+          (task.deadline ? ' · 截止 ' + new Date(task.deadline).toLocaleString('zh-CN') : '');
+        row.append(check, label);
+        courseBox.append(row);
+      }
+    }
+    catalog.append(courseBox);
+  }
+  const summary = educoderSummary();
+  byId('educoder-summary').textContent =
+    '已选 ' + summary.selected + ' 关 · 可执行 ' + summary.executable + ' 关 · ' +
+    '目录里已满 ' + summary.skippedFull + ' 关自动跳过、不扣额度 · ' +
+    '预计额度 ' + summary.quota + ' · ' +
+    (summary.earliest ? '最早截止 ' + new Date(summary.earliest).toLocaleString('zh-CN') : '无截止时间') +
+    (summary.blocked.length ? ' · 待复核 ' + summary.blocked.length + ' 关' : '');
+}
+byId('educoder-invert').onclick = () => {
+  const executable = educoderTasks().filter(task => ['unstarted', 'partial'].includes(task.status));
+  const next = new Set();
+  for (const task of executable) if (!educoderSelected.has(task.task_id)) next.add(task.task_id);
+  educoderSelected = next;
+  renderEducoder();
+};
+byId('educoder-clear').onclick = () => {
+  educoderSelected = new Set();
+  renderEducoder();
+};
 
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
@@ -181,6 +299,9 @@ async function refresh() {
   byId('platforms').textContent = data.platforms.map(platform => platform.name + ' · ' + platform.state).join('　');
   jobs = data.jobs;
   exercises = data.exercises;
+  educoderCourses = (data.educoder && data.educoder.courses) || [];
+  byId('educoder-state').textContent = (data.educoder && data.educoder.state) || '未连接';
+  renderEducoder();
   byId('login').hidden = true;
   byId('panel').hidden = false;
   if (data.member.role === 'owner' && byId('admin').hidden) {

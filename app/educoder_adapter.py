@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""P0 read-only Educoder adapter skeleton.
+
+Scope for P0: list courses, list homeworks, read one task, read one
+score. No submit, no evaluate, no file write to the platform, no live
+network call and no real credential in this module.
+
+Two read-back sources are compared, never merged silently:
+
+* blueforst CLI shape (``./cli/educoder.mjs``: ``accounts`` /
+  ``courses`` / ``homeworks`` / ``inspect``) -- the execution layer
+  borrowed from blueforst/dsh-toolkit-educoder
+  (``@forst/dsh-educoder`` 0.2.10, MIT, see
+  ``licenses/dsh-toolkit-MIT.txt`` and ``THIRD_PARTY_NOTICES.md``).
+* the local Python educoder-cli protocol
+  (``~/workspace/educoder-cli/src/educoder_cli/``) -- the verification
+  source for P0.
+
+When the two read-backs disagree, :func:`compare_readbacks` reports
+the difference and marks the platform read-back (the educoder-cli
+verification source) as the one that wins. It does not correct
+anything automatically; the caller must report the difference first.
+
+Three blueforst behaviours are explicitly NOT borrowed:
+
+* ``pending_review`` counting as complete -- here it is a blocked
+  status that needs a re-check, not a pass.
+* a default retry limit of 12 -- P0 does no retry at all; the retry
+  cap is fixed in P1 under the Muse pacing rules.
+* image tasks scored from text alone -- image tasks must carry image
+  attachments (first 16 images); text-only scoring is not accepted.
+
+Login routes are password > cookie > SMS code. The SMS send-code
+type is 6 (SMS login); type 2 is forgot-password and its codes are
+rejected by the SMS-login form. No QR / WeChat / QQ scan login.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+__all__ = [
+    "Course",
+    "Homework",
+    "Task",
+    "ReadOnlyAdapter",
+    "calculate_selection",
+    "clear_selection",
+    "compare_readbacks",
+    "derive_status",
+    "invert_selection",
+    "redact_value",
+    "sanitize_log",
+    "select_all_ids",
+    "select_executable_ids",
+    "build_blueforst_command",
+    "build_educoder_command",
+    "build_platform_account_record",
+    "credential_dir",
+    "BLUEFORST_COMMANDS",
+    "EDUCODER_COMMANDS",
+    "BORROWED_FROM_BLUEFORST",
+    "NOT_BORROWED_FROM_BLUEFORST",
+    "SMS_LOGIN_TYPE",
+]
+
+SMS_LOGIN_TYPE = 6
+
+BORROWED_FROM_BLUEFORST = (
+    "self-healing CLI structure (./cli/educoder.mjs, .baseline)",
+    "SessionController resident session (24h reuse, idle not destroyed)",
+    "credential isolation patch (credential-boundary.patch.yml)",
+    "queue dedup (one active task per account, passed/pending_review skipped in its queue)",
+    "SKILL.md injection via workspace sync (.dsh/skills/educoder-cli/SKILL.md)",
+    "isolation acceptance script (stand-in model + smoke before real accounts)",
+)
+
+NOT_BORROWED_FROM_BLUEFORST = (
+    "pending_review counting as complete",
+    "default retry limit of 12",
+    "image tasks scored from text alone (no image attachments)",
+    "model routing (official deepseek-flash)",
+)
+
+BLUEFORST_COMMANDS = {
+    "accounts": ["./cli/educoder.mjs", "accounts"],
+    "courses": ["./cli/educoder.mjs", "courses", "--account", "{account}"],
+    "homeworks": ["./cli/educoder.mjs", "homeworks", "--account", "{account}",
+                  "--course", "{course_id}"],
+    "inspect": ["./cli/educoder.mjs", "inspect", "--account", "{account}",
+                "--task", "{task_id}"],
+}
+
+EDUCODER_COMMANDS = {
+    # Password is never placed on the command line; the CLI prompts for it.
+    "login": ["educoder", "login", "--login", "{login}"],
+    "status": ["educoder", "status"],
+    "courses": ["educoder", "courses", "--json"],
+    "homeworks": ["educoder", "homeworks", "--course", "{course_id}", "--json"],
+    "task": ["educoder", "task", "--course", "{course_id}",
+             "--homework", "{homework_id}", "--json"],
+    "code": ["educoder", "code", "--course", "{course_id}",
+             "--homework", "{homework_id}", "--json"],
+    "vm-exec": ["educoder", "vm-exec", "--course", "{course_id}",
+                "--homework", "{homework_id}", "--command", "{command}", "--json"],
+    "sms-login-send": ["educoder", "sms-login", "--phone", "{phone}",
+                       "--send-code", "--type", str(SMS_LOGIN_TYPE)],
+    "sms-login": ["educoder", "sms-login", "--phone", "{phone}",
+                  "--type", str(SMS_LOGIN_TYPE)],
+}
+
+SECRET_KEYS = {
+    "password", "code", "sms_code", "verification_code", "cookie",
+    "session", "_educoder_session", "autologin_trustie", "token",
+    "api_key", "secret", "invite", "authorization",
+}
+
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
+_FORBIDDEN_PROFILES = {"default", "shared", "shared-default", "default-profile"}
+
+
+def derive_status(old_score, max_score, *, pending_review=False,
+                  late_registered_zero=False):
+    """Derive a task status from its scores.
+
+    ``pending_review`` is never a pass: it is blocked until a re-check
+    confirms the official score. ``late_registered_zero`` is a content
+    score of 100 with a registered score of 0 (late first submission);
+    only the teacher can change it, so it is blocked too.
+    """
+    if late_registered_zero:
+        return "late_registered_zero"
+    if pending_review:
+        return "pending_review"
+    if max_score is None or max_score <= 0:
+        return "unstarted"
+    if old_score is None:
+        return "unstarted"
+    if old_score >= max_score:
+        return "full"
+    if old_score > 0:
+        return "partial"
+    return "unstarted"
+
+
+@dataclass(frozen=True)
+class Course:
+    course_id: str
+    identifier: str
+    name: str
+    school: str = ""
+    tasks_count: int = 0
+
+
+@dataclass(frozen=True)
+class Homework:
+    homework_id: str
+    course_id: str
+    name: str
+    challenge_count: int = 0
+    finished_challenge_count: int = 0
+    end_time: str = ""
+    status: str = ""
+
+
+@dataclass(frozen=True)
+class Task:
+    task_id: str
+    homework_id: str
+    course_id: str
+    title: str = ""
+    old_score: float = 0
+    max_score: float = 0
+    status: str = ""
+    deadline: str = ""
+    content_score: float | None = None
+    registered_score: float | None = None
+    source: str = ""
+
+    def __post_init__(self):
+        if not self.status:
+            object.__setattr__(self, "status", derive_status(
+                self.old_score, self.max_score,
+                pending_review=False,
+                late_registered_zero=(
+                    self.content_score == 100
+                    and self.registered_score == 0),
+            ))
+
+    @property
+    def is_full(self):
+        return self.status == "full"
+
+    @property
+    def is_executable(self):
+        """Only unstarted / partial tasks may be queued for execution."""
+        return self.status in ("unstarted", "partial")
+
+    @property
+    def is_blocked(self):
+        return self.status in ("pending_review", "late_registered_zero")
+
+
+def _row_value(row, *names, default=None):
+    if isinstance(row, dict):
+        for name in names:
+            if name in row and row[name] is not None:
+                return row[name]
+        return default
+    for name in names:
+        if hasattr(row, name):
+            return getattr(row, name)
+    return default
+
+
+def _course_from_row(row):
+    return Course(
+        course_id=str(_row_value(row, "course_id", "id", "identifier", default="")),
+        identifier=str(_row_value(row, "identifier", "course_id", "id", default="")),
+        name=str(_row_value(row, "name", default="")),
+        school=str(_row_value(row, "school", default="") or ""),
+        tasks_count=int(_row_value(row, "tasks_count", default=0) or 0),
+    )
+
+
+def _homework_from_row(row, course_id=""):
+    return Homework(
+        homework_id=str(_row_value(row, "homework_id", "id", default="")),
+        course_id=str(_row_value(row, "course_id", default=course_id)),
+        name=str(_row_value(row, "name", default="")),
+        challenge_count=int(_row_value(row, "challenge_count", default=0) or 0),
+        finished_challenge_count=int(
+            _row_value(row, "finished_challenge_count", default=0) or 0),
+        end_time=str(_row_value(row, "end_time", default="") or ""),
+        status=str(_row_value(row, "status", default="") or ""),
+    )
+
+
+def _task_from_row(row):
+    old = _row_value(row, "old_score", "final_score", "score", default=0) or 0
+    maximum = _row_value(row, "max_score", "full_score", default=0) or 0
+    content = _row_value(row, "content_score", default=None)
+    registered = _row_value(row, "registered_score", default=None)
+    status = str(_row_value(row, "status", default="") or "")
+    if not status:
+        status = derive_status(
+            old, maximum,
+            pending_review=bool(_row_value(row, "pending_review", default=False)),
+            late_registered_zero=(content == 100 and registered == 0),
+        )
+    return Task(
+        task_id=str(_row_value(row, "task_id", "id", "game_id", default="")),
+        homework_id=str(_row_value(row, "homework_id", default="")),
+        course_id=str(_row_value(row, "course_id", default="")),
+        title=str(_row_value(row, "title", "name", "subject", default="") or ""),
+        old_score=old,
+        max_score=maximum,
+        status=status,
+        deadline=str(_row_value(row, "deadline", "end_time", default="") or ""),
+        content_score=content,
+        registered_score=registered,
+        source=str(_row_value(row, "source", default="") or ""),
+    )
+
+
+class ReadOnlyAdapter:
+    """Read-only adapter. A ``source`` supplies the four read calls.
+
+    The source may be a fixture object in tests or, from P1, a verified
+    live reader. With no source configured every call raises instead
+    of touching a real account, so this skeleton can never submit or
+    leak a credential by accident.
+    """
+
+    def __init__(self, source=None):
+        self.source = source
+
+    def _require_source(self):
+        if self.source is None:
+            raise RuntimeError(
+                "P0 read-only skeleton: no live source configured; "
+                "supply a fixture or verified source")
+        return self.source
+
+    def list_courses(self, account):
+        if not isinstance(account, str) or not account.strip():
+            raise ValueError("account must be a non-empty string")
+        source = self._require_source()
+        rows = source.list_courses(account)
+        return [_course_from_row(row) for row in rows]
+
+    def list_homeworks(self, course_id):
+        if not isinstance(course_id, str) or not course_id.strip():
+            raise ValueError("course_id must be a non-empty string")
+        source = self._require_source()
+        rows = source.list_homeworks(course_id)
+        return [_homework_from_row(row, course_id) for row in rows]
+
+    def get_task(self, task_id):
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task_id must be a non-empty string")
+        source = self._require_source()
+        return _task_from_row(source.get_task(task_id))
+
+    def get_score(self, task_id):
+        """Re-read a task and return its scores. No caching in P0."""
+        task = self.get_task(task_id)
+        return {
+            "task_id": task.task_id,
+            "old_score": task.old_score,
+            "max_score": task.max_score,
+            "content_score": task.content_score,
+            "registered_score": task.registered_score,
+            "status": task.status,
+        }
+
+
+def flatten_tasks(courses):
+    """Flatten a courses -> homeworks -> tasks catalog to tasks.
+
+    ``courses`` is a list of dicts with ``homeworks`` each holding a
+    ``tasks`` list, as returned by ``/api/view``.
+    """
+    tasks = []
+    for course in courses or []:
+        for homework in course.get("homeworks", []) or []:
+            for row in homework.get("tasks", []) or []:
+                merged = dict(row)
+                merged.setdefault("course_id", course.get("course_id", ""))
+                merged.setdefault("homework_id", homework.get("homework_id", ""))
+                merged.setdefault("deadline",
+                                homework.get("end_time", "") or row.get("deadline", ""))
+                tasks.append(_task_from_row(merged))
+    return tasks
+
+
+def select_all_ids(courses):
+    return {task.task_id for task in flatten_tasks(courses)}
+
+
+def select_executable_ids(courses):
+    return {task.task_id for task in flatten_tasks(courses) if task.is_executable}
+
+
+def invert_selection(courses, selected_ids):
+    """Invert within the given catalog scope; full tasks stay unselected."""
+    selected = set(selected_ids or [])
+    executable = select_executable_ids(courses)
+    return executable - selected
+
+
+def clear_selection():
+    return set()
+
+
+def _parse_deadline(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def calculate_selection(courses, selected_ids):
+    """Calculate a selection before enqueue. Read-only, no side effect.
+
+    Full tasks are skipped (not submitted, no quota). Blocked tasks
+    (``pending_review``, ``late_registered_zero``) are neither executed
+    nor skipped as full; they are reported separately.
+    """
+    tasks = flatten_tasks(courses)
+    task_by_id = {task.task_id: task for task in tasks}
+    selected = [task for task in tasks if task.task_id in (selected_ids or [])]
+    executable = [task for task in selected if task.is_executable]
+    skipped_full = [task for task in selected if task.is_full]
+    blocked = [task for task in selected if task.is_blocked]
+    deadlines = [_parse_deadline(task.deadline) for task in executable]
+    deadlines = [deadline for deadline in deadlines if deadline is not None]
+    return {
+        "selected_count": len(selected),
+        "executable_count": len(executable),
+        "skipped_full_count": len(skipped_full),
+        "blocked_count": len(blocked),
+        "quota_estimate": len(executable),
+        "executable_ids": [task.task_id for task in executable],
+        "skipped_full_ids": [task.task_id for task in skipped_full],
+        "blocked_ids": [task.task_id for task in blocked],
+        "blocked": [{"task_id": task.task_id, "status": task.status,
+                     "title": task.title} for task in blocked],
+        "earliest_deadline": (min(deadlines).isoformat() if deadlines else None),
+    }
+
+
+def compare_readbacks(blueforst_rows, educoder_rows, key="task_id"):
+    """Compare two read-backs and report differences. No correction.
+
+    The educoder-cli (Python protocol) read-back is the verification
+    source: when the two disagree the report marks
+    ``resolution: platform_readback_wins`` and ``corrected: False``.
+    The caller must report the difference first; inputs are not mutated.
+    """
+    def index(rows):
+        result = {}
+        for row in rows or []:
+            row_key = row.get(key) if isinstance(row, dict) else getattr(row, key, None)
+            if row_key is not None:
+                result[str(row_key)] = row
+        return result
+
+    left = index(blueforst_rows)
+    right = index(educoder_rows)
+    fields = ("old_score", "max_score", "status", "deadline", "title")
+    differences = []
+    for task_id in sorted(set(left) | set(right)):
+        for field_name in fields:
+            blue_value = _row_value(left.get(task_id, {}), field_name, default=None)
+            edu_value = _row_value(right.get(task_id, {}), field_name, default=None)
+            # Normalise numeric scores so 100 and 100.0 compare equal.
+            if field_name in ("old_score", "max_score"):
+                try:
+                    blue_value = float(blue_value) if blue_value is not None else None
+                    edu_value = float(edu_value) if edu_value is not None else None
+                except (TypeError, ValueError):
+                    pass
+            if blue_value != edu_value:
+                differences.append({
+                    "task_id": task_id,
+                    "field": field_name,
+                    "blueforst": blue_value,
+                    "educoder_cli": edu_value,
+                    "resolution": "platform_readback_wins",
+                    "corrected": False,
+                })
+    return differences
+
+
+def build_blueforst_command(name, **kwargs):
+    """Return the blueforst CLI argv for ``name``. Builds, never runs."""
+    if name not in BLUEFORST_COMMANDS:
+        raise ValueError(f"unknown blueforst command: {name}")
+    argv = []
+    for part in BLUEFORST_COMMANDS[name]:
+        if part.startswith("{") and part.endswith("}"):
+            key = part[1:-1]
+            if key not in kwargs:
+                raise ValueError(f"missing argument for blueforst command: {key}")
+            argv.append(str(kwargs[key]))
+        else:
+            argv.append(part)
+    return argv
+
+
+def build_educoder_command(name, **kwargs):
+    """Return the educoder-cli argv for ``name``. Builds, never runs.
+
+    ``submit`` is intentionally unavailable in P0 and raises.
+    Passwords are never placed on the command line.
+    """
+    if name == "submit":
+        raise NotImplementedError("P0: submit is not available; see P1")
+    if name not in EDUCODER_COMMANDS:
+        raise ValueError(f"unknown educoder command: {name}")
+    argv = []
+    for part in EDUCODER_COMMANDS[name]:
+        if part.startswith("{") and part.endswith("}"):
+            key = part[1:-1]
+            if key not in kwargs:
+                raise ValueError(f"missing argument for educoder command: {key}")
+            argv.append(str(kwargs[key]))
+        else:
+            argv.append(part)
+    return argv
+
+
+def redact_value(value):
+    """Mask a secret value for logs. The original is never returned."""
+    if value is None:
+        return "***"
+    text = str(value)
+    if len(text) <= 4:
+        return "***"
+    return text[:2] + "***" + text[-2:]
+
+
+def sanitize_log(record):
+    """Return a copy of ``record`` with secret values masked."""
+    if isinstance(record, dict):
+        return {
+            key: ("***" if str(key).lower() in SECRET_KEYS else sanitize_log(value))
+            for key, value in record.items()
+        }
+    if isinstance(record, (list, tuple)):
+        return [sanitize_log(item) for item in record]
+    if isinstance(record, str):
+        masked = record
+        for key in ("_educoder_session", "autologin_trustie", "password", "cookie"):
+            masked = re.sub(rf"({key}=)[^;,\s]+", r"\1***", masked,
+                            flags=re.IGNORECASE)
+        return masked
+    return record
+
+
+def credential_dir(account_id, base_dir):
+    """Per-account login-state directory. One account, one directory."""
+    if not isinstance(account_id, str) or not _PROFILE_RE.match(account_id):
+        raise ValueError("account_id must be 3-64 letters, digits, - or _")
+    return Path(base_dir) / f"educoder-cli-account-{account_id}"
+
+
+def build_platform_account_record(owner, platform_account_id,
+                                  browser_profile_id, login_state_dir,
+                                  student_id=None, user_id=None):
+    """Build a platform-account registry record. Validates isolation.
+
+    The browser profile must be a real per-account profile: the shared
+    default profile (``default`` / ``shared``) is rejected, and the
+    login-state directory must live under that account's own directory.
+    """
+    if not owner or not platform_account_id:
+        raise ValueError("owner and platform_account_id are required")
+    if not browser_profile_id or not _PROFILE_RE.match(browser_profile_id):
+        raise ValueError("browser_profile_id must be a per-account profile id")
+    if browser_profile_id.lower() in _FORBIDDEN_PROFILES:
+        raise ValueError("shared default browser profile is forbidden")
+    state_dir = Path(login_state_dir)
+    if not state_dir.is_absolute():
+        raise ValueError("login_state_dir must be an absolute path")
+    if platform_account_id not in state_dir.name and owner not in state_dir.name:
+        raise ValueError("login_state_dir must belong to this account")
+    return {
+        "owner": owner,
+        "platform_account_id": platform_account_id,
+        "browser_profile_id": browser_profile_id,
+        "login_state_dir": str(state_dir),
+        "student_id": student_id,
+        "user_id": user_id,
+        "verified": False,
+    }
