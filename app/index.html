@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>协作者作业面板 · 真实 DSH 试点</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.55 system-ui, sans-serif; color: #16253a; background: #f3f5f9; }
+    * { box-sizing: border-box; }
+    main { max-width: 760px; margin: auto; padding: clamp(16px, 4vw, 36px); }
+    h1 { margin: 0; font-size: 1.8rem; }
+    h2 { margin: 0 0 .5rem; font-size: 1.16rem; }
+    p { margin: .45rem 0; }
+    section { background: white; border: 1px solid #dce2ea; border-radius: 14px; padding: 18px; margin: 14px 0; }
+    button, input { font: inherit; min-height: 42px; border-radius: 8px; }
+    button { background: #1446a0; color: white; padding: 8px 14px; border: 0; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: default; }
+    input { border: 1px solid #8c99ab; padding: 8px 10px; max-width: 100%; }
+    form { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; margin: .85rem 0; }
+    .muted { color: #506078; }
+    .job { padding: .85rem 0; border-top: 1px solid #e3e8ef; overflow-wrap: anywhere; }
+    .job strong { display: block; }
+    .job p { font-size: .9rem; }
+    .exercise { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .65rem; padding: .6rem 0; border-top: 1px solid #e3e8ef; }
+    .link-text { overflow-wrap: anywhere; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>协作者作业面板</h1>
+  <p class="muted">私有试点 · 服务器 DSH 真实运行 · 自有 Python 题</p>
+  <section id="login">
+    <h2>试点登录</h2>
+    <form id="login-form">
+      <label for="invite">一次性邀请</label>
+      <input id="invite" type="password" required autocomplete="off">
+      <button>进入面板</button>
+    </form>
+    <form id="password-login">
+      <label for="username">站点账号</label>
+      <input id="username" required autocomplete="username">
+      <label for="login-password">密码</label>
+      <input id="login-password" type="password" required autocomplete="current-password">
+      <button>密码登录</button>
+    </form>
+    <p id="sms-status" class="muted" hidden>本站短信服务待开通。</p>
+    <form id="sms-login" hidden>
+      <label for="login-phone">手机号</label>
+      <input id="login-phone" type="tel" required placeholder="+86" autocomplete="tel">
+      <button id="send-code" type="button">发送验证码</button>
+      <label for="login-code">验证码</label>
+      <input id="login-code" inputmode="numeric" pattern="[0-9]{6}" required autocomplete="one-time-code">
+      <button>验证码登录</button>
+    </form>
+  </section>
+  <div id="panel" hidden>
+    <section>
+      <h2>我的站点账号</h2>
+      <p id="identity"></p>
+      <p id="quota" class="muted"></p>
+      <button id="logout" type="button">退出登录</button>
+      <details>
+        <summary>设置或更改密码</summary>
+        <form id="change-password">
+          <label for="current-password">当前密码</label>
+          <input id="current-password" type="password" autocomplete="current-password">
+          <label for="new-password">新密码</label>
+          <input id="new-password" type="password" minlength="12" required autocomplete="new-password">
+          <button>保存</button>
+        </form>
+      </details>
+    </section>
+    <section>
+      <h2>可执行作业</h2>
+      <p><strong>Python 自有测试题</strong></p>
+      <p id="platforms" class="muted"></p>
+      <div id="exercises"></div>
+      <button id="run-all" type="button">批量运行未发起作业</button>
+    </section>
+    <section>
+      <h2>我的任务</h2>
+      <div id="jobs"></div>
+    </section>
+    <section id="admin" hidden>
+      <h2>协作者管理</h2>
+      <p id="summary" class="muted"></p>
+      <ul id="members"></ul>
+      <form id="member-form">
+        <label for="member-name">账号名</label>
+        <input id="member-name" required pattern="[a-z][a-z0-9_\-]{2,23}">
+        <label for="member-quota">任务额度</label>
+        <input id="member-quota" type="number" min="0" max="1000" value="6" required>
+        <label for="member-phone">绑定手机号（选填）</label>
+        <input id="member-phone" type="tel" placeholder="+86">
+        <label><input id="member-disabled" type="checkbox"> 停用</label>
+        <label><input id="member-invite" type="checkbox" checked> 生成新邀请</label>
+        <button>保存协作者</button>
+      </form>
+      <a id="new-invite" class="link-text" hidden></a>
+    </section>
+  </div>
+  <p id="notice" role="status" aria-live="polite"></p>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const labels = {queued: '排队中', running: '执行中', passed: 'Python 测试通过', failed: '失败', cancelled: '已取消'};
+let submitting = false;
+let jobs = [];
+let exercises = [];
+let refreshId = 0;
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+function renderJobs() {
+  const hasNew = exercises.some(exercise => !jobs.some(job => job.exercise === exercise.id));
+  byId('run-all').disabled = submitting || !hasNew;
+  byId('exercises').replaceChildren();
+  for (const exercise of exercises) {
+    const latest = jobs.find(job => job.exercise === exercise.id);
+    const row = document.createElement('div');
+    row.className = 'exercise';
+    const name = document.createElement('strong');
+    name.textContent = exercise.title + ' · ' + exercise.total + ' 个用例';
+    const button = document.createElement('button');
+    const retry = latest && ['failed', 'cancelled'].includes(latest.status);
+    button.type = 'button';
+    button.disabled = submitting || Boolean(latest && !retry);
+    button.textContent = retry ? '重试' : latest ? labels[latest.status] : '执行这项';
+    button.onclick = () => run(retry ? {exercise: exercise.id, retryId: latest.id} : {exercise: exercise.id});
+    row.append(name, button);
+    byId('exercises').append(row);
+  }
+  byId('jobs').textContent = jobs.length ? '' : '暂无任务';
+  for (const job of jobs) {
+    const card = document.createElement('div');
+    card.className = 'job';
+    const title = document.createElement('strong');
+    title.textContent = (exercises.find(exercise => exercise.id === job.exercise)?.title || job.exercise) +
+      ' · ' + labels[job.status];
+    card.append(title);
+    const rows = [
+      '任务号 ' + job.id,
+      '开始时间 ' + new Date(job.started_at).toLocaleString('zh-CN'),
+      job.ended_at && '结束时间 ' + new Date(job.ended_at).toLocaleString('zh-CN'),
+      job.dsh_session && 'DSH 会话 ' + job.dsh_session,
+      job.passed !== null && '用例通过 ' + job.passed + '/' + job.total,
+      job.dsh_session && '模型 ' + job.loaded_model + ' · ' + job.reasoning,
+      job.error
+    ];
+    for (const row of rows.filter(Boolean)) {
+      const detail = document.createElement('p');
+      detail.textContent = row;
+      card.append(detail);
+    }
+    if (['queued', 'running'].includes(job.status)) {
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.textContent = job.status === 'queued' ? '取消排队' : '停止任务';
+      cancel.onclick = () => action('/api/cancel', {id: job.id}, '已取消');
+      card.append(cancel);
+    }
+    byId('jobs').append(card);
+  }
+}
+
+async function refresh() {
+  const sequence = ++refreshId;
+  const data = await api('/api/view');
+  if (sequence !== refreshId) return;
+  byId('identity').textContent = data.identity + (data.member.role === 'owner' ? ' · 项目所有者' : ' · 协作者');
+  byId('quota').textContent = '已使用或预留 ' + data.used + '/' + data.member.quota + ' 个任务额度';
+  byId('current-password').required = Boolean(data.member.has_password);
+  byId('platforms').textContent = data.platforms.map(platform => platform.name + ' · ' + platform.state).join('　');
+  jobs = data.jobs;
+  exercises = data.exercises;
+  byId('login').hidden = true;
+  byId('panel').hidden = false;
+  if (data.member.role === 'owner' && byId('admin').hidden) {
+    byId('admin').hidden = false;
+    await refreshMembers();
+  }
+  renderJobs();
+}
+
+async function login(path, body) {
+  try {
+    await api(path, body);
+    byId('invite').value = '';
+    byId('login-password').value = '';
+    byId('login-code').value = '';
+    await refresh();
+    byId('notice').textContent = '';
+  } catch (error) {
+    byId('notice').textContent = error.message;
+  }
+}
+
+byId('login-form').addEventListener('submit', event => {
+  event.preventDefault();
+  login('/api/login', {invite: byId('invite').value.trim()});
+});
+byId('password-login').addEventListener('submit', event => {
+  event.preventDefault();
+  login('/api/login/password', {username: byId('username').value.trim(), password: byId('login-password').value});
+});
+byId('send-code').onclick = async () => {
+  const button = byId('send-code');
+  button.disabled = true;
+  const result = await action('/api/sms/send', {phone: byId('login-phone').value.trim()},
+                              '如果手机号已绑定且可发送，请检查短信。');
+  if (result) setTimeout(() => { button.disabled = false; }, 90000);
+  else button.disabled = false;
+};
+byId('sms-login').addEventListener('submit', event => {
+  event.preventDefault();
+  login('/api/login/sms', {phone: byId('login-phone').value.trim(), code: byId('login-code').value.trim()});
+});
+async function action(path, body, status) {
+  try {
+    const result = await api(path, body);
+    byId('notice').textContent = status;
+    return result;
+  } catch (error) {
+    byId('notice').textContent = error.message;
+  }
+}
+async function run(body) {
+  if (submitting) return;
+  submitting = true;
+  renderJobs();
+  try {
+    const result = await api('/api/run', body);
+    await refresh();
+    const results = result.jobs || [result];
+    const count = results.filter(job => job.created).length;
+    const skipped = results.filter(job => job.reason).length;
+    byId('notice').textContent = '新增 ' + count + ' 项' + (skipped ? '，' + skipped + ' 项额度不足' : '');
+  } catch (error) {
+    byId('notice').textContent = error.message;
+  } finally {
+    submitting = false;
+    renderJobs();
+  }
+}
+byId('run-all').onclick = () => run({exercise: 'all'});
+byId('logout').onclick = async () => {
+  if (await action('/api/logout', {}, '已退出')) location.reload();
+};
+byId('change-password').addEventListener('submit', async event => {
+  event.preventDefault();
+  const result = await action('/api/password', {
+    current: byId('current-password').value, password: byId('new-password').value
+  }, '密码已保存');
+  if (result) {
+    event.target.reset();
+    await refresh().catch(error => { byId('notice').textContent = error.message; });
+  }
+});
+async function refreshMembers() {
+  const data = await api('/api/admin/members');
+  byId('summary').textContent = Object.entries(labels).map(([key, label]) =>
+    label + ' ' + (data.summary[key] || 0)).join('　');
+  byId('members').replaceChildren();
+  for (const member of data.members) {
+    const item = document.createElement('li');
+    item.textContent = member.owner + ' · ' + member.used + '/' + member.quota +
+      (member.disabled ? ' · 已停用' : '');
+    byId('members').append(item);
+  }
+}
+byId('member-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const result = await action('/api/admin/members', {
+    username: byId('member-name').value.trim(), quota: Number(byId('member-quota').value),
+    disabled: byId('member-disabled').checked, invite: byId('member-invite').checked,
+    phone: byId('member-phone').value.trim() || null
+  }, '协作者设置已保存');
+  if (!result) return;
+  const link = byId('new-invite');
+  link.hidden = !result.invite;
+  if (result.invite) {
+    const url = new URL(location.pathname, location.origin);
+    url.hash = 'invite=' + result.invite;
+    link.href = url;
+    link.textContent = url.href;
+  }
+  await refreshMembers().catch(error => { byId('notice').textContent = error.message; });
+});
+
+const invite = new URLSearchParams(location.hash.slice(1)).get('invite');
+api('/api/capabilities').then(data => {
+  byId('sms-login').hidden = !data.sms;
+  byId('sms-status').hidden = data.sms;
+}).catch(() => {});
+if (invite) {
+  history.replaceState(null, '', location.pathname);
+  refresh().catch(() => login('/api/login', {invite}));
+} else {
+  refresh().catch(() => {});
+}
+setInterval(() => {
+  if (!byId('panel').hidden && !document.hidden) {
+    refresh().catch(error => { byId('notice').textContent = error.message; });
+  }
+}, 2000);
+</script>
+</body>
+</html>

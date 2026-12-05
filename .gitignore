@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+*.key
+*.token
+*.pem
+credentials/
+node_modules/
+runtime/
+.preview/

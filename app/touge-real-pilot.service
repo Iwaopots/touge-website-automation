@@ -1,0 +1,24 @@
+[Unit]
+Description=Touge private collaborator pilot
+Requires=touge-real-model.service
+After=touge-real-model.service
+
+[Service]
+Type=simple
+DynamicUser=true
+StateDirectory=touge-real-pilot
+LoadCredential=model-relay-token:/etc/touge-real-pilot/model-relay-token
+LoadCredential=invite-trial:/etc/touge-real-pilot/invite-trial
+LoadCredential=invite-smoke:/etc/touge-real-pilot/invite-smoke
+ExecStart=/usr/bin/python3 -B /opt/touge-real-pilot/pilot.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+BindReadOnlyPaths=/srv/educoder-preview/stage-runtime/node_modules:/opt/touge-real-pilot/runtime/node_modules
+BindReadOnlyPaths=/srv/educoder-preview/src/examples/opencode-go.cordis.patch.yml:/opt/touge-real-pilot/opencode-go.yml
+InaccessiblePaths=-/run/credentials/touge-real-model.service
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

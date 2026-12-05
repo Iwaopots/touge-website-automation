@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Private collaborator pilot for real DSH Python exercises."""
+
+import ast
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import signal
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from sms import TencentSms
+
+ROOT = Path(__file__).resolve().parent
+RUNTIME = ROOT / 'runtime/node_modules'
+MODEL_CONFIG = ROOT / 'opencode-go.yml'
+MODEL = 'deepseek-v4.1-flash'
+ORIGIN = os.environ.get('TOUGE_ORIGIN', 'http://127.0.0.1:13089')
+HOST = urlsplit(ORIGIN).netloc
+SECURE_COOKIE = '; Secure' if ORIGIN.startswith('https://') else ''
+EXERCISES = {
+    'clamp': {
+        'title': '数值范围限制', 'args': ['value', 'lower', 'upper'],
+        'prompt': 'Write clamp(value, lower, upper) for lower <= upper. Constrain value to the interval.',
+        'cases': [((-1, 0, 8), 0), ((9, 0, 8), 8), ((3, 0, 8), 3),
+                  ((0, 0, 8), 0), ((8, 0, 8), 8), ((1, 2, 2), 2)],
+    },
+    'max_pair': {
+        'title': '两数取较大值', 'args': ['left', 'right'],
+        'prompt': 'Write max_pair(left, right) to return the larger of two integers.',
+        'cases': [((3, 8), 8), ((9, 1), 9), ((4, 4), 4), ((-9, -1), -1), ((0, -1), 0)],
+    },
+    'is_even': {
+        'title': '判断整数是否为偶数', 'args': ['value'],
+        'prompt': 'Write is_even(value) to return a Python bool: true iff the integer is divisible by 2.',
+        'cases': [((0,), True), ((1,), False), ((8,), True), ((-4,), True), ((-9,), False)],
+    },
+}
+MEMBER_NAME = re.compile(r'[a-z][a-z0-9_-]{2,23}')
+PHONE = re.compile(r'\+861[3-9][0-9]{9}')
+UI = (ROOT / 'index.html').read_bytes()
+
+
+class InvalidSolution(ValueError):
+    pass
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def event_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for child in value:
+            yield from event_strings(child)
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from event_strings(child)
+
+
+def grade(source, exercise_id):
+    fenced = re.search(r'```(?:python)?\s*([\s\S]+?)```', source)
+    code = (fenced.group(1) if fenced else source).strip()
+    if len(code) > 2048:
+        raise InvalidSolution('source too large')
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        raise InvalidSolution('invalid Python syntax') from exc
+    allowed = (ast.Module, ast.FunctionDef, ast.arguments, ast.arg, ast.Return,
+               ast.Call, ast.Name, ast.Load, ast.If, ast.IfExp, ast.Compare,
+               ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.BoolOp, ast.And,
+               ast.Or, ast.Constant, ast.UnaryOp, ast.USub, ast.Not,
+               ast.BinOp, ast.Mod, ast.NotEq)
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        raise InvalidSolution('expected one function')
+    fn = tree.body[0]
+    args = fn.args
+    exercise = EXERCISES[exercise_id]
+    if (fn.name != exercise_id or fn.decorator_list or args.defaults
+            or args.kw_defaults or args.vararg or args.kwarg or args.posonlyargs
+            or args.kwonlyargs or [a.arg for a in args.args] != exercise['args']):
+        raise InvalidSolution('unexpected function signature')
+    annotations = [fn.returns, *(arg.annotation for arg in args.args)]
+    if any(a is not None and (not isinstance(a, ast.Name) or a.id not in {'int', 'bool'})
+           for a in annotations):
+        raise InvalidSolution('unsupported type annotation')
+    fn.returns = None
+    for arg in args.args:
+        arg.annotation = None
+    if ast.get_docstring(fn, clean=False) is not None:
+        fn.body.pop(0)
+    if not fn.body:
+        raise InvalidSolution('empty function')
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed):
+            raise InvalidSolution('unsupported AST operation ' + type(node).__name__)
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in ('min', 'max'):
+                raise InvalidSolution('unexpected function call')
+        if isinstance(node, ast.Constant):
+            if type(node.value) not in (int, bool) or abs(node.value) > 10**9:
+                raise InvalidSolution('unsupported constant')
+    scope = {'__builtins__': {'min': min, 'max': max}}
+    exec(compile(tree, '<pilot-exercise>', 'exec'), scope)
+    passed = 0
+    for values, expected in exercise['cases']:
+        actual = scope[exercise_id](*values)
+        passed += type(actual) is type(expected) and actual == expected
+    return passed, digest(code)
+
+
+def stop_dsh(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        process.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+
+
+def run_dsh(relay_port, relay_token, exercise_id, cancelled):
+    with tempfile.TemporaryDirectory(prefix='touge-dsh-') as directory:
+        temp = Path(directory)
+        dsh_home = temp / '.dsh'
+        profile = dsh_home / 'profiles/headless'
+        profile.mkdir(parents=True)
+        (profile / 'node_modules').symlink_to(RUNTIME, target_is_directory=True)
+        model_yaml = MODEL_CONFIG.read_text()
+        model_yaml, replaced = re.subn(
+            r'(?m)^([ \t]*baseURL:).*$',
+            r'\1 http://127.0.0.1:' + str(relay_port) + '/native/v1',
+            model_yaml,
+        )
+        if replaced != 1 or 'apiKeyEnv: OPENCODE_GO_API_KEY' not in model_yaml:
+            raise RuntimeError('unsupported DSH model configuration')
+        patch = temp / 'model.yml'
+        patch.write_text(model_yaml.replace('OPENCODE_GO_API_KEY', 'TOUGE_MODEL_TOKEN'))
+        env = {
+            'PATH': '/usr/local/bin:/usr/bin:/bin',
+            'HOME': directory,
+            'DSH_HOME': str(dsh_home),
+            'DSH_TELEMETRY_DISABLED': '1',
+            'DSH_DESKTOP_ENABLED': '0',
+            'DSH_BROWSER_USE_ENABLED': '0',
+            'TOUGE_MODEL_TOKEN': relay_token,
+        }
+        prompt = EXERCISES[exercise_id]['prompt'] + (
+            ' Use a single function with no imports, loops, assignments, or annotations. '
+            'Do not use tools or read files. Return only Python source in a Python code block.'
+        )
+        process = subprocess.Popen(
+            [str(RUNTIME / '.bin/dsh'), 'headless', '--patch', str(patch),
+             '--approval-policy', 'never', '--json', prompt],
+            cwd=temp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding='utf-8', start_new_session=True,
+        )
+        deadline = time.monotonic() + 75
+        while True:
+            if cancelled.is_set() or time.monotonic() >= deadline:
+                stop_dsh(process)
+                raise RuntimeError('DSH task cancelled or timed out')
+            try:
+                stdout, stderr = process.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    if process.returncode:
+        hints = re.findall(r'\b(?:EACCES|EPERM|ENOENT|ENOTDIR|ERR_[A-Z_]+|[45][0-9][0-9])\b',
+                           stderr)
+        print('DSH subprocess failed:', process.returncode, ' '.join(sorted(set(hints))), flush=True)
+        raise RuntimeError('DSH subprocess failed')
+    events = [json.loads(line) for line in stdout.splitlines() if line.startswith('{')]
+    texts = [value for event in events for value in event_strings(event)]
+    session = next((value for value in texts if re.fullmatch(r'session-[a-zA-Z0-9_-]{8,100}', value)), None)
+    candidates = [value for value in texts if 'def ' + exercise_id + '(' in value]
+    if not session or not candidates:
+        raise RuntimeError('DSH response missing session or source')
+    failure = None
+    for candidate in sorted(set(candidates), key=len, reverse=True):
+        try:
+            passed, source_hash = grade(candidate, exercise_id)
+            return session, passed, source_hash
+        except InvalidSolution as exc:
+            failure = exc
+    raise failure
+
+
+class Pilot:
+    def __init__(self, database, credentials, relay_port, relay_token, sms=None):
+        self.database = database
+        self.relay_port = relay_port
+        self.relay_token = relay_token
+        self.sms = sms
+        self.sms_secret = secrets.token_bytes(32)
+        self.worker_lock = threading.Lock()
+        self.control_lock = threading.Lock()
+        self.running = {}
+        with closing(self.connect()) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS invites (
+                    token_hash TEXT PRIMARY KEY, owner TEXT NOT NULL, used_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL, status TEXT NOT NULL,
+                    started_at TEXT NOT NULL, ended_at TEXT, dsh_session TEXT,
+                    passed INTEGER, source_hash TEXT, error TEXT,
+                    loaded_model TEXT NOT NULL, reasoning TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS members (
+                    owner TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'collaborator',
+                    quota INTEGER NOT NULL DEFAULT 6, password_hash TEXT, disabled INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS password_failures (
+                    owner TEXT PRIMARY KEY, window_started INTEGER NOT NULL, failures INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sms_requests (
+                    id INTEGER PRIMARY KEY, phone TEXT NOT NULL, sent INTEGER NOT NULL,
+                    code_hash TEXT, attempts INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS sms_requests_lookup ON sms_requests(phone, sent);
+            """)
+            job_columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
+            if 'exercise' not in job_columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN exercise TEXT NOT NULL DEFAULT 'clamp'")
+            if 'charged' not in job_columns:
+                db.execute('ALTER TABLE jobs ADD COLUMN charged INTEGER NOT NULL DEFAULT 0')
+            member_columns = {row['name'] for row in db.execute('PRAGMA table_info(members)')}
+            if 'phone' not in member_columns:
+                db.execute('ALTER TABLE members ADD COLUMN phone TEXT')
+            db.execute('CREATE UNIQUE INDEX IF NOT EXISTS member_phone ON members(phone) WHERE phone IS NOT NULL')
+            db.execute('DROP INDEX IF EXISTS one_active_or_passed')
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_per_exercise "
+                       "ON jobs(owner,exercise) WHERE status IN ('queued','running','passed')")
+            db.execute("INSERT OR IGNORE INTO members (owner, role) VALUES ('trial','owner')")
+            db.execute("INSERT OR IGNORE INTO members (owner) VALUES ('smoke')")
+            db.execute("INSERT OR IGNORE INTO members (owner) SELECT DISTINCT owner FROM invites")
+            db.execute("UPDATE jobs SET status='failed', ended_at=?, error='服务重启，任务未完成' "
+                       "WHERE status IN ('queued','running')", (now(),))
+            db.execute("DELETE FROM sessions WHERE expires_at <= unixepoch()")
+            for owner in ('trial', 'smoke'):
+                path = credentials / ('invite-' + owner)
+                db.execute('INSERT OR IGNORE INTO invites VALUES (?,?,NULL)',
+                           (digest(path.read_text().strip()), owner))
+
+    def connect(self):
+        db = sqlite3.connect(self.database, timeout=8)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def login(self, invite):
+        token = secrets.token_urlsafe(32)
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT i.owner FROM invites i JOIN members m ON m.owner=i.owner '
+                             'WHERE i.token_hash=? AND i.used_at IS NULL AND m.disabled=0',
+                             (digest(invite),)).fetchone()
+            if row is None:
+                return None
+            db.execute('UPDATE invites SET used_at=? WHERE token_hash=?', (now(), digest(invite)))
+            db.execute('INSERT INTO sessions VALUES (?,?,unixepoch() + 28800)',
+                       (digest(token), row['owner']))
+        return token
+
+    def owner(self, token):
+        with closing(self.connect()) as db:
+            row = db.execute('SELECT s.owner FROM sessions s JOIN members m ON m.owner=s.owner '
+                             'WHERE s.token_hash=? AND s.expires_at>unixepoch() AND m.disabled=0',
+                             (digest(token),)).fetchone()
+            return row['owner'] if row else None
+
+    def logout(self, token):
+        with closing(self.connect()) as db, db:
+            db.execute('DELETE FROM sessions WHERE token_hash=?', (digest(token),))
+
+    @staticmethod
+    def password_hash(password, salt):
+        result = hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
+        return salt.hex() + ':' + result.hex()
+
+    def set_password(self, owner, password, current):
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            old = db.execute('SELECT password_hash FROM members WHERE owner=?', (owner,)).fetchone()[0]
+            if old and (not current or not hmac.compare_digest(
+                    self.password_hash(current, bytes.fromhex(old.split(':')[0])), old)):
+                raise PermissionError('当前密码不正确')
+            db.execute('UPDATE members SET password_hash=? WHERE owner=?',
+                       (self.password_hash(password, secrets.token_bytes(16)), owner))
+            db.execute('DELETE FROM password_failures WHERE owner=?', (owner,))
+
+    def login_password(self, owner, password):
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM password_failures WHERE window_started <= unixepoch() - 900')
+            member = db.execute('SELECT password_hash FROM members WHERE owner=? AND disabled=0',
+                                (owner,)).fetchone()
+            failure_owner = owner if member else '__unknown__'
+            attempted = db.execute('SELECT failures FROM password_failures WHERE owner=?',
+                                   (failure_owner,)).fetchone()
+            if attempted and attempted[0] >= 5:
+                return None
+            stored = member['password_hash'] if member else None
+            if stored is None:
+                self.password_hash(password, bytes(16))
+            elif hmac.compare_digest(self.password_hash(password, bytes.fromhex(stored.split(':')[0])), stored):
+                token = secrets.token_urlsafe(32)
+                db.execute('DELETE FROM password_failures WHERE owner=?', (owner,))
+                db.execute('INSERT INTO sessions VALUES (?,?,unixepoch() + 28800)',
+                           (digest(token), owner))
+                return token
+            db.execute('INSERT INTO password_failures VALUES (?,unixepoch(),1) '
+                       'ON CONFLICT(owner) DO UPDATE SET failures=failures+1', (failure_owner,))
+            return None
+
+    def member(self, owner):
+        with closing(self.connect()) as db:
+            return dict(db.execute('SELECT owner,role,quota,password_hash IS NOT NULL AS has_password '
+                                   'FROM members WHERE owner=?', (owner,)).fetchone())
+
+    def sms_code(self, phone, code):
+        return hmac.digest(self.sms_secret, (phone + ':' + code).encode(), 'sha256').hex()
+
+    def send_code(self, phone):
+        code = f'{secrets.randbelow(1000000):06d}'
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM sms_requests WHERE sent <= unixepoch() - 86400')
+            recent = db.execute('SELECT COUNT(*), MAX(sent) > unixepoch() - 90 FROM sms_requests '
+                                'WHERE phone=?', (phone,)).fetchone()
+            total = db.execute('SELECT COUNT(*) FROM sms_requests WHERE sent > unixepoch() - 3600').fetchone()[0]
+            known = db.execute('SELECT 1 FROM members WHERE phone=? AND disabled=0', (phone,)).fetchone()
+            if not known or recent[0] >= 5 or recent[1] or total >= 30:
+                return
+            request_id = db.execute('INSERT INTO sms_requests(phone,sent,code_hash) VALUES (?,unixepoch(),?)',
+                                    (phone, self.sms_code(phone, code))).lastrowid
+        try:
+            self.sms.send(phone, code)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            with closing(self.connect()) as db, db:
+                db.execute('UPDATE sms_requests SET code_hash=NULL WHERE id=?', (request_id,))
+            print('SMS provider did not accept the message', flush=True)
+
+    def login_sms(self, phone, code):
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            member = db.execute('SELECT owner FROM members WHERE phone=? AND disabled=0', (phone,)).fetchone()
+            attempt = db.execute('SELECT id,code_hash,attempts FROM sms_requests WHERE phone=? AND '
+                                 'sent > unixepoch() - 300 ORDER BY id DESC LIMIT 1', (phone,)).fetchone()
+            if not member or not attempt or not attempt['code_hash'] or attempt['attempts'] >= 5:
+                return None
+            if not hmac.compare_digest(attempt['code_hash'], self.sms_code(phone, code)):
+                db.execute('UPDATE sms_requests SET attempts=attempts+1 WHERE id=?', (attempt['id'],))
+                return None
+            db.execute('UPDATE sms_requests SET code_hash=NULL WHERE id=?', (attempt['id'],))
+            token = secrets.token_urlsafe(32)
+            db.execute('INSERT INTO sessions VALUES (?,?,unixepoch() + 28800)',
+                       (digest(token), member['owner']))
+            return token
+
+    def admin_update(self, actor, target, quota, disabled, invite, phone=None):
+        if self.member(actor)['role'] != 'owner' or actor == target:
+            raise PermissionError('只有项目所有者可管理协作者')
+        token = secrets.token_urlsafe(32) if invite else None
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('INSERT INTO members (owner,quota,disabled) VALUES (?,?,?) '
+                       'ON CONFLICT(owner) DO UPDATE SET quota=excluded.quota,disabled=excluded.disabled',
+                       (target, quota, int(disabled)))
+            if phone is not None:
+                db.execute('UPDATE members SET phone=? WHERE owner=?', (phone or None, target))
+                if phone:
+                    db.execute('UPDATE sms_requests SET code_hash=NULL WHERE phone=?', (phone,))
+            if disabled:
+                db.execute('DELETE FROM sessions WHERE owner=?', (target,))
+                db.execute('DELETE FROM invites WHERE owner=? AND used_at IS NULL', (target,))
+                db.execute("UPDATE jobs SET status='cancelled',ended_at=? "
+                           "WHERE owner=? AND status='queued'", (now(), target))
+            elif token:
+                db.execute('DELETE FROM invites WHERE owner=? AND used_at IS NULL', (target,))
+                db.execute('INSERT INTO invites VALUES (?,?,NULL)', (digest(token), target))
+        return token
+
+    def admin_members(self):
+        with closing(self.connect()) as db:
+            members = [dict(row, used=self.usage(db, row['owner'])) for row in db.execute(
+                'SELECT owner,role,quota,disabled FROM members ORDER BY owner')]
+            summary = dict(db.execute('SELECT status,COUNT(*) FROM jobs GROUP BY status'))
+            return {'members': members, 'summary': summary}
+
+    @staticmethod
+    def usage(db, owner):
+        return db.execute("SELECT COUNT(*) FROM jobs WHERE owner=? AND "
+                          "(charged=1 OR status='queued')", (owner,)).fetchone()[0]
+
+    def quota(self, owner):
+        with closing(self.connect()) as db:
+            return self.usage(db, owner)
+
+    def enqueue(self, owner, exercises, retry_id=None):
+        results = []
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            member = db.execute('SELECT quota,disabled FROM members WHERE owner=?', (owner,)).fetchone()
+            if member['disabled']:
+                raise PermissionError('账号已停用')
+            remaining = member['quota'] - self.usage(db, owner)
+            for exercise in exercises:
+                job = db.execute(
+                    'SELECT id,status FROM jobs WHERE owner=? AND exercise=? ORDER BY rowid DESC LIMIT 1',
+                    (owner, exercise)).fetchone()
+                if job and (job['status'] not in ('failed', 'cancelled') or job['id'] != retry_id):
+                    results.append({'id': job['id'], 'exercise': exercise, 'created': False})
+                    continue
+                if remaining <= 0:
+                    results.append({'exercise': exercise, 'created': False, 'reason': '额度不足'})
+                    continue
+                job_id = secrets.token_hex(16)
+                db.execute("INSERT INTO jobs (id,owner,status,started_at,loaded_model,reasoning,exercise) "
+                           "VALUES (?,?,'queued',?,?,?,?)", (job_id, owner, now(), MODEL, 'max', exercise))
+                remaining -= 1
+                results.append({'id': job_id, 'exercise': exercise, 'created': True})
+        for item in results:
+            if item['created']:
+                threading.Thread(target=self.execute, args=(item['id'], item['exercise']), daemon=True).start()
+        return results
+
+    def cancel(self, owner, job_id):
+        with self.control_lock:
+            with closing(self.connect()) as db, db:
+                cursor = db.execute("UPDATE jobs SET status='cancelled',ended_at=? "
+                                    "WHERE id=? AND owner=? AND status IN ('queued','running')",
+                                    (now(), job_id, owner))
+                changed = bool(cursor.rowcount)
+            if changed and job_id in self.running:
+                self.running[job_id].set()
+            return changed
+
+    def execute(self, job_id, exercise):
+        with self.worker_lock:
+            cancelled = threading.Event()
+            with self.control_lock:
+                with closing(self.connect()) as db, db:
+                    cursor = db.execute("UPDATE jobs SET status='running', started_at=?, charged=1 "
+                                        "WHERE id=? AND status='queued'", (now(), job_id))
+                    if not cursor.rowcount:
+                        return
+                self.running[job_id] = cancelled
+            try:
+                session, passed, source_hash = run_dsh(self.relay_port, self.relay_token, exercise, cancelled)
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, ArithmeticError,
+                    NameError, SyntaxError, TypeError) as exc:
+                if not cancelled.is_set():
+                    hint = str(exc) if isinstance(exc, InvalidSolution) else getattr(exc, 'errno', '')
+                    print('Pilot execution failed:', type(exc).__name__, hint, flush=True)
+                    with closing(self.connect()) as db, db:
+                        db.execute("UPDATE jobs SET status='failed', ended_at=?, error=? "
+                                   "WHERE id=? AND status='running'",
+                                   (now(), 'DSH、模型或测试流程失败，请重试', job_id))
+            else:
+                status = 'passed' if passed == len(EXERCISES[exercise]['cases']) else 'failed'
+                with closing(self.connect()) as db, db:
+                    db.execute('UPDATE jobs SET status=?, ended_at=?, dsh_session=?, passed=?, '
+                               "source_hash=?, error=? WHERE id=? AND status='running'",
+                               (status, now(), session, passed, source_hash,
+                                None if status == 'passed' else 'Python 用例未全部通过', job_id))
+            finally:
+                with self.control_lock:
+                    self.running.pop(job_id, None)
+
+    def jobs(self, owner, job_id=None):
+        with closing(self.connect()) as db:
+            rows = db.execute('SELECT id,status,started_at,ended_at,dsh_session,passed,source_hash,'
+                              'error,loaded_model,reasoning,exercise,charged FROM jobs '
+                              'WHERE owner=? AND (? IS NULL OR id=?) ORDER BY rowid DESC LIMIT 30',
+                              (owner, job_id, job_id)).fetchall()
+            return [dict(row, total=len(EXERCISES[row['exercise']]['cases'])) for row in rows]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, body, kind='application/json; charset=utf-8', headers=()):
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; "
+                         "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        for key, value in headers:
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def session_token(self):
+        cookie = SimpleCookie()
+        cookie.load(self.headers.get('Cookie', ''))
+        token = cookie.get('touge_pilot')
+        return token.value if token else ''
+
+    def owner(self):
+        token = self.session_token()
+        return self.server.pilot.owner(token) if token else None
+
+    def login_reply(self, token):
+        if not token:
+            return self.reply(401, {'error': '登录失败，核对凭据后再试'})
+        cookie = 'touge_pilot=' + token + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800' + SECURE_COOKIE
+        return self.reply(200, {'status': 'ok'}, headers=(('Set-Cookie', cookie),))
+
+    def do_GET(self):
+        if self.headers.get('Host') != HOST:
+            return self.reply(403, {'error': '仅限私有入口'})
+        if self.path == '/health':
+            return self.reply(200, {'status': 'ok'})
+        if self.path == '/':
+            return self.reply(200, UI, 'text/html; charset=utf-8')
+        if self.path == '/api/capabilities':
+            return self.reply(200, {'sms': self.server.pilot.sms is not None})
+        owner = self.owner()
+        if not owner:
+            return self.reply(401, {'error': '请用试点邀请登录'})
+        pilot = self.server.pilot
+        if self.path == '/api/view':
+            return self.reply(200, {
+                'identity': owner, 'member': pilot.member(owner), 'used': pilot.quota(owner),
+                'jobs': pilot.jobs(owner), 'exercises': [
+                    {'id': key, 'title': item['title'], 'total': len(item['cases'])}
+                    for key, item in EXERCISES.items()
+                ],
+                'platforms': [{'name': '头歌', 'state': '未连接'}, {'name': 'PTA', 'state': '未连接'}],
+            })
+        job_path = re.fullmatch(r'/api/jobs/([a-f0-9]{32})', self.path)
+        if job_path:
+            jobs = pilot.jobs(owner, job_path[1])
+            if jobs:
+                return self.reply(200, jobs[0])
+            return self.reply(404, {'error': '任务不存在'})
+        if self.path == '/api/admin/members':
+            if pilot.member(owner)['role'] != 'owner':
+                return self.reply(403, {'error': '只有项目所有者可管理协作者'})
+            return self.reply(200, pilot.admin_members())
+        return self.reply(404, {'error': '未知入口'})
+
+    def do_POST(self):
+        if self.headers.get('Host') != HOST or self.headers.get('Origin') != ORIGIN:
+            return self.reply(403, {'error': '仅限私有入口'})
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 1 <= length <= 2048 or self.headers.get_content_type() != 'application/json':
+                raise ValueError
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError
+        except (TypeError, ValueError):
+            return self.reply(400, {'error': '请求格式不正确'})
+        pilot = self.server.pilot
+        if self.path == '/api/login':
+            invite = body.get('invite')
+            if not isinstance(invite, str) or not re.fullmatch(r'[A-Za-z0-9_-]{32,64}', invite):
+                return self.reply(400, {'error': '邀请格式不正确'})
+            return self.login_reply(pilot.login(invite))
+        if self.path == '/api/login/password':
+            username, password = body.get('username'), body.get('password')
+            if (not isinstance(username, str) or not MEMBER_NAME.fullmatch(username) or
+                    not isinstance(password, str) or not 12 <= len(password) <= 128):
+                return self.reply(400, {'error': '账号或密码格式不正确'})
+            return self.login_reply(pilot.login_password(username, password))
+        if self.path in ('/api/sms/send', '/api/login/sms'):
+            if pilot.sms is None:
+                return self.reply(503, {'error': '本站短信服务尚未开通'})
+            phone = body.get('phone')
+            if not isinstance(phone, str) or not PHONE.fullmatch(phone):
+                return self.reply(400, {'error': '请输入 +86 开头的手机号'})
+            if self.path.endswith('/send'):
+                pilot.send_code(phone)
+                return self.reply(202, {'status': 'accepted'})
+            code = body.get('code')
+            if not isinstance(code, str) or not re.fullmatch(r'[0-9]{6}', code):
+                return self.reply(400, {'error': '验证码为六位数字'})
+            return self.login_reply(pilot.login_sms(phone, code))
+        owner = self.owner()
+        if not owner:
+            return self.reply(401, {'error': '请用试点邀请登录'})
+        if self.path == '/api/logout':
+            pilot.logout(self.session_token())
+            return self.reply(200, {'status': 'ok'}, headers=(
+                ('Set-Cookie', 'touge_pilot=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' + SECURE_COOKIE),
+            ))
+        if self.path == '/api/password':
+            password, current = body.get('password'), body.get('current', '')
+            if (not isinstance(password, str) or not 12 <= len(password) <= 128 or
+                    not isinstance(current, str) or len(current) > 128):
+                return self.reply(400, {'error': '密码需要 12–128 个字符'})
+            try:
+                pilot.set_password(owner, password, current)
+            except PermissionError as exc:
+                return self.reply(403, {'error': str(exc)})
+            return self.reply(200, {'status': 'ok'})
+        if self.path == '/api/admin/members':
+            username, quota = body.get('username'), body.get('quota')
+            disabled, invite = body.get('disabled'), body.get('invite')
+            phone = body.get('phone')
+            if (not isinstance(username, str) or not MEMBER_NAME.fullmatch(username) or
+                    type(quota) is not int or not 0 <= quota <= 1000 or
+                    type(disabled) is not bool or type(invite) is not bool or
+                    (phone is not None and (not isinstance(phone, str) or (phone and not PHONE.fullmatch(phone))))):
+                return self.reply(400, {'error': '协作者设置格式不正确'})
+            try:
+                token = pilot.admin_update(owner, username, quota, disabled, invite, phone)
+            except PermissionError as exc:
+                return self.reply(403, {'error': str(exc)})
+            except sqlite3.IntegrityError:
+                return self.reply(409, {'error': '手机号已关联其他站点账号'})
+            return self.reply(200, {'invite': token})
+        if self.path == '/api/run':
+            exercise = body.get('exercise', 'clamp')
+            retry_id = body.get('retryId')
+            if retry_id is not None and (not isinstance(retry_id, str) or
+                                         not re.fullmatch(r'[0-9a-f]{32}', retry_id)):
+                return self.reply(400, {'error': '任务号格式不正确'})
+            if not isinstance(exercise, str) or (exercise != 'all' and exercise not in EXERCISES):
+                return self.reply(400, {'error': '作业不存在'})
+            selected = EXERCISES if exercise == 'all' else (exercise,)
+            try:
+                results = pilot.enqueue(owner, selected, retry_id if exercise != 'all' else None)
+            except PermissionError as exc:
+                return self.reply(403, {'error': str(exc)})
+            return self.reply(202, {'jobs': results} if exercise == 'all' else results[0])
+        if self.path == '/api/cancel':
+            job_id = body.get('id')
+            if not isinstance(job_id, str) or not re.fullmatch(r'[a-f0-9]{32}', job_id):
+                return self.reply(400, {'error': '任务号格式不正确'})
+            if pilot.cancel(owner, job_id):
+                return self.reply(200, {'status': 'cancelled'})
+            return self.reply(404, {'error': '任务不存在或已结束'})
+        return self.reply(404, {'error': '未知入口'})
+
+
+def main():
+    credentials = Path(os.environ['CREDENTIALS_DIRECTORY'])
+    relay_token = (credentials / 'model-relay-token').read_text().strip()
+    sms_config = credentials / 'sms-config'
+    sms = TencentSms(json.loads(sms_config.read_text())) if sms_config.is_file() else None
+    with ThreadingHTTPServer(('127.0.0.1', 13089), Handler) as web:
+        web.pilot = Pilot(Path(os.environ['STATE_DIRECTORY']) / 'jobs.sqlite',
+                          credentials, 13090, relay_token, sms)
+        web.serve_forever()
+
+
+if __name__ == '__main__':
+    main()

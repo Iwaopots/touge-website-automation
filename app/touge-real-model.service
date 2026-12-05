@@ -1,0 +1,23 @@
+[Unit]
+Description=Touge real pilot model relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=true
+Environment=DSH_GO_MODEL_BIND=127.0.0.1
+Environment=DSH_GO_MODEL_CLIENT_NETWORK=127.0.0.0/8
+Environment=DSH_GO_MODEL_PORT=13090
+Environment=DSH_GO_MODEL_REASONING=max
+LoadCredential=opencode-go.key:/etc/touge-real-pilot/opencode-go
+LoadCredential=educoder-go-relay.token:/etc/touge-real-pilot/model-relay-token
+ExecStart=/usr/bin/python3 -B /opt/touge-real-pilot/model_relay.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
