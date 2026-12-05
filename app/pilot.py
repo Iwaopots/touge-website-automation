@@ -227,6 +227,9 @@ class Pilot:
         # set_educoder_catalog. Nothing in this store holds a password,
         # SMS code or cookie.
         self.educoder_catalogs = {}
+        # P1: verified submit source, injected by the deployment (a
+        # fixture in tests). None means submit is unavailable.
+        self.educoder_source = None
         with closing(self.connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS invites (
@@ -249,6 +252,15 @@ class Pilot:
                     verified INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (owner, platform_account_id),
                     UNIQUE (browser_profile_id)
+                );
+                CREATE TABLE IF NOT EXISTS educoder_receipts (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                    platform_account_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                    homework_id TEXT NOT NULL, course_id TEXT NOT NULL,
+                    old_score REAL, new_score REAL, content_score REAL,
+                    registered_score REAL, status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    submitted_at TEXT NOT NULL, error TEXT
                 );
                 CREATE TABLE IF NOT EXISTS members (
                     owner TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'collaborator',
@@ -418,6 +430,72 @@ class Pilot:
             'courses': courses,
             'accounts': self.platform_accounts(owner),
         }
+
+    def educoder_preview(self, owner, selected_ids):
+        """Server-side selection calculation (P1).
+
+        Recomputes from this server's own catalog; client-supplied
+        scores are never trusted. Read-only: no enqueue, no submit.
+        """
+        if not isinstance(selected_ids, list) or not all(
+                isinstance(task_id, str) for task_id in selected_ids):
+            raise ValueError('selected_ids must be a list of strings')
+        return educoder_adapter.calculate_selection(
+            self.educoder_catalog(owner), set(selected_ids))
+
+    def submit_educoder_task(self, owner, platform_account_id, task_id,
+                             code, source=None):
+        """Submit code for one Educoder task (P1, single-level only).
+
+        Checks that the platform account belongs to this site identity,
+        finds the task in this server's catalog, then delegates to the
+        adapter. Every outcome -- passed, failed, refused, unknown --
+        is stored as a receipt. No batch, no queue here; that is P2.
+        """
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError('code must be a non-empty string')
+        if len(code.encode('utf-8')) > educoder_adapter.MAX_CODE_BYTES:
+            raise ValueError('code exceeds 64 KiB')
+        submit_source = source if source is not None else self.educoder_source
+        if submit_source is None:
+            raise RuntimeError('提交来源未配置')
+        with closing(self.connect()) as db:
+            account = db.execute(
+                'SELECT 1 FROM platform_accounts WHERE owner=? AND platform_account_id=?',
+                (owner, platform_account_id)).fetchone()
+        if account is None:
+            raise PermissionError('平台账号不属于当前站点身份')
+        tasks = {task.task_id: task for task in
+                 educoder_adapter.flatten_tasks(self.educoder_catalog(owner))}
+        task = tasks.get(task_id)
+        if task is None:
+            raise ValueError('作业不存在')
+        receipt = educoder_adapter.submit_single_task(submit_source, task, code)
+        receipt_id = secrets.token_hex(16)
+        with closing(self.connect()) as db, db:
+            db.execute(
+                'INSERT INTO educoder_receipts (id,owner,platform_account_id,'
+                'task_id,homework_id,course_id,old_score,new_score,'
+                'content_score,registered_score,status,attempts,submitted_at,error) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (receipt_id, owner, platform_account_id, receipt['task_id'],
+                 receipt['homework_id'], receipt['course_id'],
+                 receipt['old_score'], receipt['new_score'],
+                 receipt['content_score'], receipt['registered_score'],
+                 receipt['status'], receipt['attempts'],
+                 receipt['submitted_at'], receipt['error']))
+        return dict(receipt, id=receipt_id)
+
+    def educoder_receipts(self, owner, receipt_id=None):
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                'SELECT id,owner,platform_account_id,task_id,homework_id,'
+                'course_id,old_score,new_score,content_score,'
+                'registered_score,status,attempts,submitted_at,error '
+                'FROM educoder_receipts WHERE owner=? AND (? IS NULL OR id=?) '
+                'ORDER BY rowid DESC LIMIT 30',
+                (owner, receipt_id, receipt_id)).fetchall()
+            return [dict(row) for row in rows]
 
     def sms_code(self, phone, code):
         return hmac.digest(self.sms_secret, (phone + ':' + code).encode(), 'sha256').hex()
@@ -656,7 +734,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {'error': '仅限私有入口'})
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 1 <= length <= 2048 or self.headers.get_content_type() != 'application/json':
+            # P1: a single code submission may carry up to 64 KiB of
+            # code; every other endpoint keeps the 2 KiB limit.
+            max_length = 70000 if self.path == '/api/educoder/submit' else 2048
+            if not 1 <= length <= max_length or self.headers.get_content_type() != 'application/json':
                 raise ValueError
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
@@ -743,6 +824,31 @@ class Handler(BaseHTTPRequestHandler):
             if pilot.cancel(owner, job_id):
                 return self.reply(200, {'status': 'cancelled'})
             return self.reply(404, {'error': '任务不存在或已结束'})
+        if self.path == '/api/educoder/preview':
+            task_ids = body.get('task_ids')
+            try:
+                return self.reply(200, pilot.educoder_preview(owner, task_ids))
+            except ValueError as exc:
+                return self.reply(400, {'error': str(exc)})
+        if self.path == '/api/educoder/submit':
+            platform_account_id, task_id, code = (
+                body.get('platform_account_id'), body.get('task_id'), body.get('code'))
+            if (not isinstance(platform_account_id, str) or not platform_account_id
+                    or not isinstance(task_id, str) or not task_id
+                    or not isinstance(code, str)):
+                return self.reply(400, {'error': '提交参数格式不正确'})
+            try:
+                receipt = pilot.submit_educoder_task(
+                    owner, platform_account_id, task_id, code)
+            except PermissionError as exc:
+                return self.reply(403, {'error': str(exc)})
+            except ValueError as exc:
+                return self.reply(400, {'error': str(exc)})
+            except RuntimeError as exc:
+                return self.reply(503, {'error': str(exc)})
+            if receipt['status'] == 'refused':
+                return self.reply(409, receipt)
+            return self.reply(202, receipt)
         return self.reply(404, {'error': '未知入口'})
 
 

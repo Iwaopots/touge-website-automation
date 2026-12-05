@@ -13,6 +13,7 @@
     p { margin: .45rem 0; }
     section { background: white; border: 1px solid #dce2ea; border-radius: 14px; padding: 18px; margin: 14px 0; }
     button, input { font: inherit; min-height: 42px; border-radius: 8px; }
+    textarea { width: 100%; min-height: 120px; font: inherit; border: 1px solid #8c99ab; border-radius: 8px; padding: 8px 10px; }
     button { background: #1446a0; color: white; padding: 8px 14px; border: 0; cursor: pointer; }
     button:disabled { opacity: .55; cursor: default; }
     input { border: 1px solid #8c99ab; padding: 8px 10px; max-width: 100%; }
@@ -87,7 +88,10 @@
         <button id="educoder-invert" type="button">反选</button>
         <button id="educoder-clear" type="button">清空</button>
       </div>
-      <p class="muted">本轮只做清单展示和选择计算，不入队、不执行；已满的关自动跳过、不扣额度；待评审、迟交登记 0 的关先标出来，等复核。确认入队在 P1 开放。</p>
+      <p class="muted">P1 只做单关提交，不批量入队；已满的关自动跳过、不扣额度；待评审、迟交登记 0 的关先标出来，等复核。批量入队在 P2 开放。</p>
+      <label for="educoder-code">提交代码（单关测试用；P3 起由 DSH 生成，人工粘贴只用于测试）</label>
+      <textarea id="educoder-code" rows="6" placeholder="把要提交的代码粘贴在这里，再点对应关卡的“执行这关”"></textarea>
+      <p id="educoder-receipt" class="muted"></p>
     </section>
     <section>
       <h2>我的任务</h2>
@@ -121,7 +125,42 @@ let jobs = [];
 let exercises = [];
 let refreshId = 0;
 let educoderCourses = [];
+let educoderAccounts = [];
 let educoderSelected = new Set();
+let educoderSubmitting = false;
+async function submitEducoderTask(task) {
+  if (educoderSubmitting) return;
+  const code = byId('educoder-code').value;
+  if (!code.trim()) {
+    byId('educoder-receipt').textContent = '先在代码框里粘贴要提交的代码。';
+    return;
+  }
+  if (!educoderAccounts.length) {
+    byId('educoder-receipt').textContent = '还没有登记头歌账号，无法提交。';
+    return;
+  }
+  if (!confirm('确认提交「' + (task.title || task.task_id) + '」吗？旧分 ' +
+               task.old_score + '/' + task.max_score + '。')) return;
+  educoderSubmitting = true;
+  renderEducoder();
+  try {
+    const receipt = await api('/api/educoder/submit', {
+      platform_account_id: educoderAccounts[0].platform_account_id,
+      task_id: task.task_id, code
+    });
+    byId('educoder-receipt').textContent =
+      '已提交：' + (task.title || task.task_id) + ' · 旧分 ' + receipt.old_score +
+      ' → 新分 ' + receipt.new_score + '/' + receipt.max_score +
+      ' · 内容分 ' + receipt.content_score + ' · 登记分 ' + receipt.registered_score +
+      ' · ' + receipt.status + ' · 尝试 ' + receipt.attempts + ' 次';
+    await refresh();
+  } catch (error) {
+    byId('educoder-receipt').textContent = '提交失败：' + error.message;
+  } finally {
+    educoderSubmitting = false;
+    renderEducoder();
+  }
+}
 const educoderStatusLabels = {
   unstarted: '未做', partial: '部分', full: '已满',
   pending_review: '待评审（需复核）', late_registered_zero: '内容满分 / 登记 0（需老师处理）'
@@ -203,6 +242,14 @@ function renderEducoder() {
           (educoderStatusLabels[task.status] || task.status) +
           (task.deadline ? ' · 截止 ' + new Date(task.deadline).toLocaleString('zh-CN') : '');
         row.append(check, label);
+        if (['unstarted', 'partial'].includes(task.status)) {
+          const submit = document.createElement('button');
+          submit.type = 'button';
+          submit.textContent = '执行这关';
+          submit.disabled = educoderSubmitting || !educoderAccounts.length;
+          submit.onclick = () => submitEducoderTask(task);
+          row.append(submit);
+        }
         courseBox.append(row);
       }
     }
@@ -300,6 +347,7 @@ async function refresh() {
   jobs = data.jobs;
   exercises = data.exercises;
   educoderCourses = (data.educoder && data.educoder.courses) || [];
+  educoderAccounts = (data.educoder && data.educoder.accounts) || [];
   byId('educoder-state').textContent = (data.educoder && data.educoder.state) || '未连接';
   renderEducoder();
   byId('login').hidden = true;

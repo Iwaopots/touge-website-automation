@@ -1,9 +1,29 @@
 #!/usr/bin/env python3
-"""P0 read-only Educoder adapter skeleton.
+"""P1 Educoder adapter: read-only (P0) plus single-level submit.
 
-Scope for P0: list courses, list homeworks, read one task, read one
-score. No submit, no evaluate, no file write to the platform, no live
-network call and no real credential in this module.
+Scope for P1: the four P0 read calls plus one single-task submit.
+No batch, no queue, no live network call and no real credential in
+this module. The submit source is injected by the caller; with no
+source configured every submit raises instead of touching a real
+account.
+
+Submit flow (game-directed, following the platform pointer):
+
+* re-read the task first; full tasks are refused (no submit, no
+  quota); ``pending_review`` and ``late_registered_zero`` are refused
+  too -- they need a re-check / the teacher, not a resubmit.
+* code tasks: ``save_code`` then ``start_evaluation`` (game_build),
+  then poll ``read_score`` every 2 seconds for up to 30 seconds.
+  A timeout is re-read once and reported as ``unknown``; it is never
+  silently resubmitted.
+* choice tasks: ``choose_build`` instead of save/evaluate. A
+  ``choose_build`` result of status -1 does not mean "not scored" --
+  the score is re-read and the re-read decides.
+* the receipt is decided by the re-read score, and it records the
+  content score and the registered score separately: a late first
+  submission can be content 100 / registered 0.
+* retry cap (Muse rule, fixed in P1): a transient failure is retried
+  at most once (2 attempts total). Never the blueforst default of 12.
 
 Two read-back sources are compared, never merged silently:
 
@@ -25,8 +45,8 @@ Three blueforst behaviours are explicitly NOT borrowed:
 
 * ``pending_review`` counting as complete -- here it is a blocked
   status that needs a re-check, not a pass.
-* a default retry limit of 12 -- P0 does no retry at all; the retry
-  cap is fixed in P1 under the Muse pacing rules.
+* a default retry limit of 12 -- P1 caps a single submit at 2
+  attempts total (one retry); see ``MAX_SUBMIT_ATTEMPTS``.
 * image tasks scored from text alone -- image tasks must carry image
   attachments (first 16 images); text-only scoring is not accepted.
 
@@ -38,8 +58,9 @@ rejected by the SMS-login form. No QR / WeChat / QQ scan login.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -48,6 +69,7 @@ __all__ = [
     "Homework",
     "Task",
     "ReadOnlyAdapter",
+    "SubmitRefused",
     "calculate_selection",
     "clear_selection",
     "compare_readbacks",
@@ -57,6 +79,8 @@ __all__ = [
     "sanitize_log",
     "select_all_ids",
     "select_executable_ids",
+    "submit_choices",
+    "submit_single_task",
     "build_blueforst_command",
     "build_educoder_command",
     "build_platform_account_record",
@@ -66,9 +90,19 @@ __all__ = [
     "BORROWED_FROM_BLUEFORST",
     "NOT_BORROWED_FROM_BLUEFORST",
     "SMS_LOGIN_TYPE",
+    "MAX_SUBMIT_ATTEMPTS",
+    "POLL_INTERVAL_SECONDS",
+    "POLL_TIMEOUT_SECONDS",
+    "MAX_CODE_BYTES",
 ]
 
 SMS_LOGIN_TYPE = 6
+# P1 retry cap (Muse rule): one retry, two attempts total. Never the
+# blueforst default of 12.
+MAX_SUBMIT_ATTEMPTS = 2
+POLL_INTERVAL_SECONDS = 2.0
+POLL_TIMEOUT_SECONDS = 30.0
+MAX_CODE_BYTES = 65536
 
 BORROWED_FROM_BLUEFORST = (
     "self-healing CLI structure (./cli/educoder.mjs, .baseline)",
@@ -105,6 +139,9 @@ EDUCODER_COMMANDS = {
              "--homework", "{homework_id}", "--json"],
     "code": ["educoder", "code", "--course", "{course_id}",
              "--homework", "{homework_id}", "--json"],
+    # P1: submit is a command shape only; this module never runs it.
+    "submit": ["educoder", "submit", "--course", "{course_id}",
+               "--homework", "{homework_id}", "--file", "{file}", "--json"],
     "vm-exec": ["educoder", "vm-exec", "--course", "{course_id}",
                 "--homework", "{homework_id}", "--command", "{command}", "--json"],
     "sms-login-send": ["educoder", "sms-login", "--phone", "{phone}",
@@ -282,7 +319,7 @@ class ReadOnlyAdapter:
     def _require_source(self):
         if self.source is None:
             raise RuntimeError(
-                "P0 read-only skeleton: no live source configured; "
+                "no live source configured; "
                 "supply a fixture or verified source")
         return self.source
 
@@ -317,6 +354,166 @@ class ReadOnlyAdapter:
             "registered_score": task.registered_score,
             "status": task.status,
         }
+
+
+class SubmitRefused(ValueError):
+    """A submit was refused before any platform write.
+
+    ``reason`` is one of ``full``, ``pending_review`` or
+    ``late_registered_zero``. A refusal submits nothing, charges no
+    quota and counts as 0 attempts.
+    """
+
+    def __init__(self, reason, task_id=""):
+        self.reason = reason
+        self.task_id = task_id
+        super().__init__(f"submit refused ({reason}) for task {task_id}")
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _validate_code(code):
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("code must be a non-empty string")
+    if len(code.encode("utf-8")) > MAX_CODE_BYTES:
+        raise ValueError("code exceeds 64 KiB")
+    return code
+
+
+def _poll_until_settled(source, task_id, poll_interval, poll_timeout, sleep):
+    """Poll read_score until passed/failed or the timeout.
+
+    Returns (final_score_dict, timed_out). A timeout is reported, not
+    retried: the caller re-reads once and reports ``unknown``.
+    """
+    deadline = time.monotonic() + poll_timeout
+    last = None
+    while True:
+        last = source.read_score(task_id)
+        if not isinstance(last, dict):
+            raise ValueError("read_score must return a dict")
+        if last.get("status") in ("passed", "failed"):
+            return last, False
+        if time.monotonic() >= deadline:
+            return last, True
+        sleep(poll_interval)
+
+
+def _receipt(task, old_score, final, status, attempts, error=None):
+    return {
+        "task_id": task.task_id,
+        "homework_id": task.homework_id,
+        "course_id": task.course_id,
+        "title": task.title,
+        "old_score": old_score,
+        "new_score": final.get("old_score") if isinstance(final, dict) else None,
+        "content_score": final.get("content_score") if isinstance(final, dict) else None,
+        "registered_score": final.get("registered_score") if isinstance(final, dict) else None,
+        "max_score": task.max_score,
+        "status": status,
+        "attempts": attempts,
+        "submitted_at": _now_iso(),
+        "error": error,
+    }
+
+
+def _submit_flow(source, task, start, *, max_attempts, poll_interval,
+                 poll_timeout, sleep):
+    """Shared single-task submit flow. ``start`` performs the write.
+
+    For code tasks ``start`` is save_code + start_evaluation; for
+    choice tasks it is choose_build. The receipt is always decided by
+    a re-read score, never by the start call's return value.
+    """
+    if source is None:
+        raise RuntimeError(
+            "P1: no verified submit source configured; "
+            "supply a fixture or verified source")
+    if not isinstance(task, Task):
+        task = _task_from_row(task)
+    fresh = _task_from_row(source.get_task(task.task_id))
+    old_score = fresh.old_score
+    if fresh.is_full:
+        return _receipt(fresh, old_score, {}, "refused", 0, "full")
+    if fresh.is_blocked:
+        return _receipt(fresh, old_score, {}, "refused", 0, fresh.status)
+    if max_attempts < 1 or max_attempts > MAX_SUBMIT_ATTEMPTS:
+        raise ValueError(f"max_attempts must be 1..{MAX_SUBMIT_ATTEMPTS}")
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            start()
+            final, timed_out = _poll_until_settled(
+                source, task.task_id, poll_interval, poll_timeout, sleep)
+            if timed_out:
+                # Re-read once; report unknown, never resubmit blindly.
+                final = source.read_score(task.task_id)
+                return _receipt(fresh, old_score, final, "unknown", attempt,
+                                "evaluation timeout; re-check, not resubmitted")
+            if final.get("status") == "passed":
+                return _receipt(fresh, old_score, final, "passed", attempt)
+            if final.get("status") == "failed":
+                return _receipt(fresh, old_score, final, "failed", attempt,
+                                "evaluation failed")
+            # No explicit status: decide from the re-read score.
+            new_score = final.get("old_score")
+            if isinstance(new_score, (int, float)) and new_score >= task.max_score > 0:
+                return _receipt(fresh, old_score, final, "passed", attempt)
+            return _receipt(fresh, old_score, final, "failed", attempt,
+                            "score did not reach full marks")
+        except Exception as exc:  # transient failure: one retry at most
+            last_error = str(exc)[:200]
+            if attempt >= max_attempts:
+                break
+            sleep(poll_interval)
+    return _receipt(fresh, old_score, {}, "failed", max_attempts, last_error)
+
+
+def submit_single_task(source, task, code, *, max_attempts=MAX_SUBMIT_ATTEMPTS,
+                       poll_interval=POLL_INTERVAL_SECONDS,
+                       poll_timeout=POLL_TIMEOUT_SECONDS, sleep=time.sleep):
+    """Submit code for one task. Game-directed, full tasks refused.
+
+    ``source`` must provide ``get_task``, ``save_code``,
+    ``start_evaluation`` and ``read_score``. No live call is made by
+    this module itself; the source is injected by the caller.
+    """
+    code = _validate_code(code)
+    if not isinstance(task, Task):
+        task = _task_from_row(task)
+
+    def start():
+        source.save_code(task.task_id, code)
+        source.start_evaluation(task.task_id)
+
+    return _submit_flow(source, task, start, max_attempts=max_attempts,
+                        poll_interval=poll_interval, poll_timeout=poll_timeout,
+                        sleep=sleep)
+
+
+def submit_choices(source, task, answers, *, max_attempts=MAX_SUBMIT_ATTEMPTS,
+                   poll_interval=POLL_INTERVAL_SECONDS,
+                   poll_timeout=POLL_TIMEOUT_SECONDS, sleep=time.sleep):
+    """Submit choice answers for one task.
+
+    ``source`` must provide ``get_task``, ``choose_build`` and
+    ``read_score``. A ``choose_build`` result of status -1 does not
+    mean "not scored": the re-read score decides, so the -1 value is
+    deliberately ignored here.
+    """
+    if not isinstance(answers, (list, tuple)) or not answers:
+        raise ValueError("answers must be a non-empty list")
+    if not isinstance(task, Task):
+        task = _task_from_row(task)
+
+    def start():
+        source.choose_build(task.task_id, list(answers))
+
+    return _submit_flow(source, task, start, max_attempts=max_attempts,
+                        poll_interval=poll_interval, poll_timeout=poll_timeout,
+                        sleep=sleep)
 
 
 def flatten_tasks(courses):
@@ -458,11 +655,9 @@ def build_blueforst_command(name, **kwargs):
 def build_educoder_command(name, **kwargs):
     """Return the educoder-cli argv for ``name``. Builds, never runs.
 
-    ``submit`` is intentionally unavailable in P0 and raises.
-    Passwords are never placed on the command line.
+    ``submit`` is a command shape only (P1); this module never runs
+    it. Passwords are never placed on the command line.
     """
-    if name == "submit":
-        raise NotImplementedError("P0: submit is not available; see P1")
     if name not in EDUCODER_COMMANDS:
         raise ValueError(f"unknown educoder command: {name}")
     argv = []
