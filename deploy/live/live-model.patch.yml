@@ -1,0 +1,27 @@
+# Live model provider: DSH talks directly to the on-host model relay
+# (OpenAI-compatible) over the educoder-live bridge network.
+# Client credential is DSH_GO_MODEL_TOKEN (model-relay-token).
+# opencode-go.key is the relay -> upstream credential, never sent by DSH.
+- id: llm-pi-ai
+  config:
+    providers:
+      opencode-go:
+        displayName: 中继 live
+        apiKeyEnv: DSH_GO_MODEL_TOKEN
+        api: openai-completions
+        baseURL: http://10.1.0.11:13090/native/v1
+        compat:
+          supportsStore: false
+          supportsDeveloperRole: false
+          supportsUsageInStreaming: true
+          maxTokensField: max_tokens
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            input: [text, image]
+            contextWindow: 1000000
+            maxTokens: 384000
+- id: agent-default-model
+  config:
+    provider: opencode-go
+    model: deepseek-v4.1-flash

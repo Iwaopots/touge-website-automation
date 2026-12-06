@@ -82,13 +82,18 @@
     <section>
       <h2>头歌作业清单（只读 · P0）</h2>
       <p id="educoder-state" class="muted">未连接</p>
+      <div>
+        <button id="educoder-refresh" type="button">刷新目录</button>
+        <button id="educoder-enqueue" type="button">加入执行队列</button>
+      </div>
       <div id="educoder-catalog"></div>
       <p id="educoder-summary" class="muted"></p>
+      <p id="educoder-queue-status" class="muted"></p>
       <div>
         <button id="educoder-invert" type="button">反选</button>
         <button id="educoder-clear" type="button">清空</button>
       </div>
-      <p class="muted">P1 只做单关提交，不批量入队；已满的关自动跳过、不扣额度；待评审、迟交登记 0 的关先标出来，等复核。批量入队在 P2 开放。</p>
+      <p class="muted">P2：批量入队进试点自己的执行队列（满分跳过、不扣额度；待评审、迟交登记 0 的关先标出来，等复核）。入队后由 DSH 插件执行；插件队列在 P2 只做交接，实际执行等 live 实例。</p>
       <label for="educoder-code">提交代码（单关测试用；P3 起由 DSH 生成，人工粘贴只用于测试）</label>
       <textarea id="educoder-code" rows="6" placeholder="把要提交的代码粘贴在这里，再点对应关卡的“执行这关”"></textarea>
       <p id="educoder-receipt" class="muted"></p>
@@ -263,6 +268,58 @@ function renderEducoder() {
     (summary.earliest ? '最早截止 ' + new Date(summary.earliest).toLocaleString('zh-CN') : '无截止时间') +
     (summary.blocked.length ? ' · 待复核 ' + summary.blocked.length + ' 关' : '');
 }
+byId('educoder-refresh').onclick = async () => {
+  if (!educoderAccounts.length) {
+    byId('educoder-queue-status').textContent = '还没有登记头歌账号，无法刷新。';
+    return;
+  }
+  byId('educoder-queue-status').textContent = '正在后台刷新目录…';
+  try {
+    const state = await api('/api/educoder/refresh', {
+      platform_account_id: educoderAccounts[0].platform_account_id});
+    byId('educoder-queue-status').textContent =
+      '刷新' + (state.state === 'running' ? '进行中，稍后自动更新。' : state.state + '。');
+    if (state.state === 'running') {
+      const timer = setInterval(async () => {
+        try {
+          const status = await api('/api/educoder/refresh');
+          if (status.state !== 'running') {
+            clearInterval(timer);
+            byId('educoder-queue-status').textContent =
+              status.state === 'done'
+                ? '目录已刷新：' + status.report.tasks + ' 关。'
+                : '刷新失败：' + (status.error || '未知原因');
+            refresh();
+          }
+        } catch (error) { clearInterval(timer); }
+      }, 3000);
+    }
+  } catch (error) {
+    byId('educoder-queue-status').textContent = '刷新失败：' + error.message;
+  }
+};
+byId('educoder-enqueue').onclick = async () => {
+  if (!educoderAccounts.length) {
+    byId('educoder-queue-status').textContent = '还没有登记头歌账号，无法入队。';
+    return;
+  }
+  if (!educoderSelected.size) {
+    byId('educoder-queue-status').textContent = '先勾选要做的关卡。';
+    return;
+  }
+  try {
+    const result = await api('/api/educoder/enqueue', {
+      platform_account_id: educoderAccounts[0].platform_account_id,
+      task_ids: [...educoderSelected]});
+    byId('educoder-queue-status').textContent =
+      '已入队 ' + result.queued_count + ' 关 · 跳过已满 ' +
+      result.skipped_full_count + ' 关 · 待复核 ' + result.blocked_count + ' 关。';
+    educoderSelected = new Set();
+    renderEducoder();
+  } catch (error) {
+    byId('educoder-queue-status').textContent = '入队失败：' + error.message;
+  }
+};
 byId('educoder-invert').onclick = () => {
   const executable = educoderTasks().filter(task => ['unstarted', 'partial'].includes(task.status));
   const next = new Set();
