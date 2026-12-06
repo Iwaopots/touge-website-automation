@@ -155,6 +155,32 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(result["earliest_deadline"],
                          "2026-12-30T20:42:00+08:00")
 
+    def test_manual_task_blocked_with_reason_never_executable(self):
+        courses = catalog()
+        courses[0]['homeworks'][0]['tasks'].append({
+            "task_id": "m6", "homework_id": "4280843",
+            "course_id": "46CXUWNA", "title": "图形化",
+            "old_score": 0, "max_score": 100, "status": "unstarted",
+            "kind": "manual",
+            "deadline": "2026-12-31T20:42:00+08:00"})
+        # Already-full manual task: skipped-full, not blocked.
+        courses[0]['homeworks'][0]['tasks'].append({
+            "task_id": "m7", "homework_id": "4280843",
+            "course_id": "46CXUWNA", "title": "图形化已满",
+            "old_score": 100, "max_score": 100, "status": "full",
+            "kind": "manual",
+            "deadline": "2026-12-31T20:42:00+08:00"})
+        result = adapter.calculate_selection(
+            courses, {"t1", "t2", "t3", "t4", "t5", "m6", "m7"})
+        self.assertEqual(result["executable_ids"], ["t1", "t3"])
+        self.assertEqual(result["blocked_count"], 3)
+        self.assertEqual(result["blocked_ids"], ["t4", "t5", "m6"])
+        self.assertEqual(result["skipped_full_ids"], ["t2", "m7"])
+        self.assertEqual(result["skipped_full_count"], 2)
+        manual = [entry for entry in result["blocked"]
+                  if entry["task_id"] == "m6"][0]
+        self.assertEqual(manual["reason"], adapter.MANUAL_REASON)
+
     def test_select_invert_clear_helpers(self):
         self.assertEqual(adapter.select_all_ids(catalog()),
                          {"t1", "t2", "t3", "t4", "t5"})

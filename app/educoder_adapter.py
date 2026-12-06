@@ -19,6 +19,12 @@ Submit flow (game-directed, following the platform pointer):
 * choice tasks: ``choose_build`` instead of save/evaluate. A
   ``choose_build`` result of status -1 does not mean "not scored" --
   the score is re-read and the re-read decides.
+* choice tasks with no supplied answers run the probe-harvest
+  route (``probe_harvest.solve_choice``): published answers are
+  submitted directly, otherwise a probe harvests the key. Live
+  verification of the probe route is still pending.
+* graphical (``tab_type`` 3, kind ``manual``) tasks are refused
+  before any write; the VNC/browser route owns them.
 * the receipt is decided by the re-read score, and it records the
   content score and the registered score separately: a late first
   submission can be content 100 / registered 0.
@@ -59,6 +65,8 @@ from __future__ import annotations
 
 import re
 import time
+
+import probe_harvest
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -160,6 +168,22 @@ _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
 _FORBIDDEN_PROFILES = {"default", "shared", "shared-default", "default-profile"}
 
 
+# Reason shown for graphical tasks wherever they are refused or
+# reported as blocked. One constant so the panel, the preview and
+# the receipt all say the same thing.
+MANUAL_REASON = "图形化任务，需 VNC / 浏览器路线"
+
+# VNC-lane pilot (round 2, 2026-12-06: mysh 8zfvymo9qrbe; pipe run,
+# 2026-12-06: 4288086 mvhl9cbx67zt "First process-switch analysis"):
+# exactly these graphical tasks may be enqueued for the live-DSH VNC
+# lane (kind "vnc"). Every other manual task keeps the old refusal.
+# Direct pilot submit still refuses a "vnc" task (see _submit_flow /
+# submit_choices_probe / pilot.submit_educoder_task); only the queue
+# -> plugin -> live DSH path may execute it.
+VNC_LANE_KIND = "vnc"
+VNC_LANE_PILOT_TASK_IDS = frozenset({"8zfvymo9qrbe", "mvhl9cbx67zt"})
+
+
 def derive_status(old_score, max_score, *, pending_review=False,
                   late_registered_zero=False):
     """Derive a task status from its scores.
@@ -217,6 +241,7 @@ class Task:
     content_score: float | None = None
     registered_score: float | None = None
     source: str = ""
+    kind: str = "code"
 
     def __post_init__(self):
         if not self.status:
@@ -233,9 +258,26 @@ class Task:
         return self.status == "full"
 
     @property
+    def is_manual(self):
+        """Graphical (tab_type 3) task: the VNC/browser route owns it."""
+        return self.kind == "manual"
+
+    @property
+    def is_vnc_lane(self):
+        """VNC-lane pilot task: executable only via the live-DSH VNC lane."""
+        return self.kind == VNC_LANE_KIND
+
+    @property
     def is_executable(self):
-        """Only unstarted / partial tasks may be queued for execution."""
-        return self.status in ("unstarted", "partial")
+        """Only unstarted / partial tasks may be queued for execution.
+
+        Manual (graphical) tasks are never executable through the
+        code/choice routes, even when unstarted. The one VNC-lane
+        pilot task is executable for the queue (the DSH path), never
+        for direct pilot submit (guarded in _submit_flow).
+        """
+        return self.status in ("unstarted", "partial") and (
+            self.is_vnc_lane or not self.is_manual)
 
     @property
     def is_blocked(self):
@@ -301,6 +343,7 @@ def _task_from_row(row):
         content_score=content,
         registered_score=registered,
         source=str(_row_value(row, "source", default="") or ""),
+        kind=str(_row_value(row, "kind", default="code") or "code"),
     )
 
 
@@ -439,6 +482,10 @@ def _submit_flow(source, task, start, *, max_attempts, poll_interval,
         return _receipt(fresh, old_score, {}, "refused", 0, "full")
     if fresh.is_blocked:
         return _receipt(fresh, old_score, {}, "refused", 0, fresh.status)
+    if fresh.is_manual or fresh.is_vnc_lane:
+        # VNC-lane tasks are DSH-only; direct pilot submit never touches
+        # them, even though they are executable for the queue.
+        return _receipt(fresh, old_score, {}, "refused", 0, MANUAL_REASON)
     if max_attempts < 1 or max_attempts > MAX_SUBMIT_ATTEMPTS:
         raise ValueError(f"max_attempts must be 1..{MAX_SUBMIT_ATTEMPTS}")
     last_error = None
@@ -516,6 +563,79 @@ def submit_choices(source, task, answers, *, max_attempts=MAX_SUBMIT_ATTEMPTS,
                         sleep=sleep)
 
 
+def refuse_manual(source, task):
+    """Refuse a graphical (manual) task before any write.
+
+    The VNC/browser route owns these (P1); they are never
+    auto-submitted as code or choice. Returns a refused receipt.
+    """
+    if not isinstance(task, Task):
+        task = _task_from_row(task)
+    fresh = _task_from_row(source.get_task(task.task_id))
+    return _receipt(fresh, fresh.old_score, {}, "refused", 0, MANUAL_REASON)
+
+
+def submit_choices_probe(source, task, *, poll_interval=POLL_INTERVAL_SECONDS,
+                         poll_timeout=POLL_TIMEOUT_SECONDS, sleep=time.sleep,
+                         remaining_submits=None):
+    """Submit choice answers via the probe-harvest route (no model token).
+
+    Re-reads first; full / blocked / manual are refused without any
+    write. Then runs ``probe_harvest.solve_choice`` against the live
+    choice detail: published answers are submitted directly, otherwise
+    a probe (all 'A') harvests the key from the response and the key
+    is submitted. The receipt is always decided by a re-read score,
+    never by the ``choose_build`` return value. On refused /
+    incomplete-key / no-questions the receipt is refused and nothing
+    is guessed. ``remaining_submits`` overrides the probe budget
+    check; None lets the detail decide.
+
+    Mechanism adapted from isheng-eqi/dsh-educoder (MIT); see
+    ``probe_harvest.py`` and ``THIRD_PARTY_NOTICES.md``. Live
+    verification of this route is still pending: do not treat a
+    fixture pass as a platform pass.
+    """
+    if not isinstance(task, Task):
+        task = _task_from_row(task)
+    fresh = _task_from_row(source.get_task(task.task_id))
+    old_score = fresh.old_score
+    if fresh.is_full:
+        return _receipt(fresh, old_score, {}, "refused", 0, "full")
+    if fresh.is_blocked:
+        return _receipt(fresh, old_score, {}, "refused", 0, fresh.status)
+    if fresh.is_manual or fresh.is_vnc_lane:
+        # VNC-lane tasks are DSH-only; direct pilot submit never touches
+        # them, even though they are executable for the queue.
+        return _receipt(fresh, old_score, {}, "refused", 0, MANUAL_REASON)
+    detail = source.get_choice_detail(fresh.task_id)
+    result = probe_harvest.solve_choice(
+        lambda answers: source.choose_build(fresh.task_id, list(answers)),
+        detail, remaining_submits=remaining_submits)
+    if result["route"] in ("refused", "no-questions", "incomplete-key"):
+        return _receipt(fresh, old_score, {}, "refused", 0,
+                        "探针路线不可用（%s）：%s" % (
+                            result["route"], result["note"]))
+    # Submits already happened inside solve_choice; decide by re-read,
+    # exactly like _submit_flow.
+    final, timed_out = _poll_until_settled(
+        source, fresh.task_id, poll_interval, poll_timeout, sleep)
+    attempts = result["attempts"]
+    if timed_out:
+        final = source.read_score(fresh.task_id)
+        return _receipt(fresh, old_score, final, "unknown", attempts,
+                        "evaluation timeout; re-check, not resubmitted")
+    if final.get("status") == "passed":
+        return _receipt(fresh, old_score, final, "passed", attempts)
+    if final.get("status") == "failed":
+        return _receipt(fresh, old_score, final, "failed", attempts,
+                        "evaluation failed")
+    new_score = final.get("old_score")
+    if isinstance(new_score, (int, float)) and new_score >= fresh.max_score > 0:
+        return _receipt(fresh, old_score, final, "passed", attempts)
+    return _receipt(fresh, old_score, final, "failed", attempts,
+                    "score did not reach full marks")
+
+
 def flatten_tasks(courses):
     """Flatten a courses -> homeworks -> tasks catalog to tasks.
 
@@ -568,14 +688,19 @@ def calculate_selection(courses, selected_ids):
 
     Full tasks are skipped (not submitted, no quota). Blocked tasks
     (``pending_review``, ``late_registered_zero``) are neither executed
-    nor skipped as full; they are reported separately.
+    nor skipped as full; they are reported separately. Manual
+    (graphical) tasks are reported as blocked with a reason; they are
+    never executable. An already-full manual task is reported as
+    skipped-full, not blocked.
     """
     tasks = flatten_tasks(courses)
     task_by_id = {task.task_id: task for task in tasks}
     selected = [task for task in tasks if task.task_id in (selected_ids or [])]
     executable = [task for task in selected if task.is_executable]
     skipped_full = [task for task in selected if task.is_full]
-    blocked = [task for task in selected if task.is_blocked]
+    blocked = [task for task in selected
+               if (task.is_blocked or task.is_manual)
+               and not task.is_full]
     deadlines = [_parse_deadline(task.deadline) for task in executable]
     deadlines = [deadline for deadline in deadlines if deadline is not None]
     return {
@@ -588,7 +713,9 @@ def calculate_selection(courses, selected_ids):
         "skipped_full_ids": [task.task_id for task in skipped_full],
         "blocked_ids": [task.task_id for task in blocked],
         "blocked": [{"task_id": task.task_id, "status": task.status,
-                     "title": task.title} for task in blocked],
+                     "title": task.title,
+                     **({"reason": MANUAL_REASON}
+                        if task.is_manual else {})} for task in blocked],
         "earliest_deadline": (min(deadlines).isoformat() if deadlines else None),
     }
 

@@ -64,13 +64,15 @@ class ScriptedSource:
     """Stand-in submit source. Scripted read_score replies, counted writes."""
 
     def __init__(self, scores=None, fail_save_times=0, fail_start_times=0,
-                 choose_status=-1):
+                 choose_status=-1, choice_detail=None, choose_response=None):
         self.tasks = {task["task_id"]: dict(task) for task in TASKS}
         self.scores = {key: [dict(row) for row in rows]
                        for key, rows in (scores or {}).items()}
         self.fail_save_times = fail_save_times
         self.fail_start_times = fail_start_times
         self.choose_status = choose_status
+        self.choice_detail = choice_detail
+        self.choose_response = choose_response
         self.save_calls = []
         self.start_calls = []
         self.choose_calls = []
@@ -93,7 +95,12 @@ class ScriptedSource:
 
     def choose_build(self, task_id, answers):
         self.choose_calls.append((task_id, list(answers)))
+        if self.choose_response is not None:
+            return dict(self.choose_response)
         return {"status": self.choose_status}
+
+    def get_choice_detail(self, task_id):
+        return self.choice_detail
 
     def read_score(self, task_id):
         self.read_calls.append(task_id)

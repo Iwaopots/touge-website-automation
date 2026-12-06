@@ -230,6 +230,8 @@ class Pilot:
         # P1: verified submit source, injected by the deployment (a
         # fixture in tests). None means submit is unavailable.
         self.educoder_source = None
+        # P2 server: background catalog refresh state per site identity.
+        self.educoder_refresh = {}
         with closing(self.connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS invites (
@@ -262,6 +264,23 @@ class Pilot:
                     attempts INTEGER NOT NULL DEFAULT 0,
                     submitted_at TEXT NOT NULL, error TEXT
                 );
+                -- P2 server: batch spool. The pilot owns this table; the
+                -- DSH plugin's queue.sqlite is exclusively owned by the
+                -- running plugin (EXCLUSIVE lock) and is never written
+                -- here. Handoff to the plugin goes through its
+                -- /dsh-educoder/api (allocate) once a live instance
+                -- exists; until then rows stay queued and visible.
+                CREATE TABLE IF NOT EXISTS educoder_queue (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                    platform_account_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                    homework_id TEXT NOT NULL, course_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    created_at TEXT NOT NULL, handed_off_at TEXT,
+                    receipt_id TEXT, error TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS educoder_queue_active
+                    ON educoder_queue(owner, platform_account_id, task_id)
+                    WHERE status IN ('queued', 'handed_off', 'running');
                 CREATE TABLE IF NOT EXISTS members (
                     owner TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'collaborator',
                     quota INTEGER NOT NULL DEFAULT 6, password_hash TEXT, disabled INTEGER NOT NULL DEFAULT 0
@@ -275,6 +294,9 @@ class Pilot:
                 );
                 CREATE INDEX IF NOT EXISTS sms_requests_lookup ON sms_requests(phone, sent);
             """)
+            queue_columns = {row['name'] for row in db.execute('PRAGMA table_info(educoder_queue)')}
+            if 'kind' not in queue_columns:
+                db.execute('ALTER TABLE educoder_queue ADD COLUMN kind TEXT')
             job_columns = {row['name'] for row in db.execute('PRAGMA table_info(jobs)')}
             if 'exercise' not in job_columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN exercise TEXT NOT NULL DEFAULT 'clamp'")
@@ -408,6 +430,20 @@ class Pilot:
                 'FROM platform_accounts WHERE owner=? ORDER BY platform_account_id',
                 (owner,)).fetchall()]
 
+    def platform_account_by_id(self, platform_account_id):
+        """Look a platform account up across site identities (P2 server).
+
+        Used by the live-source factory to resolve the per-account
+        login-state directory. Returns None when not registered.
+        """
+        with closing(self.connect()) as db:
+            row = db.execute(
+                'SELECT owner,platform_account_id,browser_profile_id,'
+                'login_state_dir,student_id,user_id,verified '
+                'FROM platform_accounts WHERE platform_account_id=?',
+                (platform_account_id,)).fetchone()
+        return dict(row) if row is not None else None
+
     def set_educoder_catalog(self, owner, courses):
         """Set the read-only catalog for one site identity (P0).
 
@@ -444,21 +480,25 @@ class Pilot:
             self.educoder_catalog(owner), set(selected_ids))
 
     def submit_educoder_task(self, owner, platform_account_id, task_id,
-                             code, source=None):
-        """Submit code for one Educoder task (P1, single-level only).
+                             code, source=None, answers=None):
+        """Submit one Educoder task (P1 single-level, P2 choice dispatch).
 
         Checks that the platform account belongs to this site identity,
         finds the task in this server's catalog, then delegates to the
-        adapter. Every outcome -- passed, failed, refused, unknown --
-        is stored as a receipt. No batch, no queue here; that is P2.
+        adapter. Code tasks go through ``submit_single_task``; choice
+        tasks (kind == 'choice' in the catalog) go through
+        ``submit_choices`` with ``answers``, or the probe-harvest route
+        when no answers are supplied; graphical tasks (kind ==
+        'manual') are refused before any write. Every outcome --
+        passed, failed, refused, unknown -- is stored as a receipt,
+        and today's run report is rewritten.
         """
-        if not isinstance(code, str) or not code.strip():
-            raise ValueError('code must be a non-empty string')
-        if len(code.encode('utf-8')) > educoder_adapter.MAX_CODE_BYTES:
-            raise ValueError('code exceeds 64 KiB')
         submit_source = source if source is not None else self.educoder_source
         if submit_source is None:
             raise RuntimeError('提交来源未配置')
+        # P2 server: the injected source may be a per-account factory.
+        if hasattr(submit_source, 'for_account'):
+            submit_source = submit_source.for_account(platform_account_id)
         with closing(self.connect()) as db:
             account = db.execute(
                 'SELECT 1 FROM platform_accounts WHERE owner=? AND platform_account_id=?',
@@ -470,7 +510,35 @@ class Pilot:
         task = tasks.get(task_id)
         if task is None:
             raise ValueError('作业不存在')
-        receipt = educoder_adapter.submit_single_task(submit_source, task, code)
+        kind = 'code'
+        for course in self.educoder_catalog(owner):
+            for homework in course.get('homeworks', []):
+                for row in homework.get('tasks', []):
+                    if row.get('task_id') == task_id:
+                        kind = row.get('kind', 'code')
+        if kind in ('manual', 'vnc'):
+            # Graphical task: refused before any write. The VNC /
+            # browser route (P1) owns these; never auto-submitted.
+            # The VNC-lane pilot task is DSH-only too: direct pilot
+            # submit refuses it the same way.
+            receipt = educoder_adapter.refuse_manual(submit_source, task)
+        elif kind == 'choice':
+            if isinstance(answers, list) and answers:
+                receipt = educoder_adapter.submit_choices(
+                    submit_source, task, answers)
+            else:
+                # No answers supplied: probe-harvest route (no model
+                # token). Refuses with a receipt when the key cannot
+                # be harvested; never guesses.
+                receipt = educoder_adapter.submit_choices_probe(
+                    submit_source, task)
+        else:
+            if not isinstance(code, str) or not code.strip():
+                raise ValueError('code must be a non-empty string')
+            if len(code.encode('utf-8')) > educoder_adapter.MAX_CODE_BYTES:
+                raise ValueError('code exceeds 64 KiB')
+            receipt = educoder_adapter.submit_single_task(
+                submit_source, task, code)
         receipt_id = secrets.token_hex(16)
         with closing(self.connect()) as db, db:
             db.execute(
@@ -484,6 +552,13 @@ class Pilot:
                  receipt['content_score'], receipt['registered_score'],
                  receipt['status'], receipt['attempts'],
                  receipt['submitted_at'], receipt['error']))
+        try:
+            self.write_educoder_run_report(
+                owner, platform_account_id, receipt['submitted_at'][:10])
+        except Exception:
+            # The report is a convenience read-out; the receipt is
+            # already stored. Never fail a submit over it.
+            pass
         return dict(receipt, id=receipt_id)
 
     def educoder_receipts(self, owner, receipt_id=None):
@@ -496,6 +571,180 @@ class Pilot:
                 'ORDER BY rowid DESC LIMIT 30',
                 (owner, receipt_id, receipt_id)).fetchall()
             return [dict(row) for row in rows]
+
+    def write_educoder_run_report(self, owner, platform_account_id,
+                                    run_date):
+        """Write one day's per-homework run report.
+
+        Reads this owner's receipts for ``run_date`` (from
+        ``educoder_receipts``) and renders ``runs/<owner>/<date>/``
+        ``result.json`` + ``REPORT.md`` via :mod:`run_report`. The
+        registered score stays unknown (None) when the platform gives
+        no read interface -- it is never guessed as 0. Refused
+        receipts map to ``blocked`` (``manual`` when the reason is the
+        graphical route); ``unknown`` maps to ``failed``.
+        """
+        import json
+
+        import run_report
+        titles = {task.task_id: task.title for task in
+                  educoder_adapter.flatten_tasks(self.educoder_catalog(owner))}
+        items = []
+        for row in self.educoder_receipts(owner):
+            if not str(row.get('submitted_at', '')).startswith(run_date):
+                continue
+            status = row['status']
+            if status == 'refused':
+                error = row.get('error') or ''
+                status = ('manual' if error.startswith(
+                    educoder_adapter.MANUAL_REASON) else 'blocked')
+            elif status == 'unknown':
+                status = 'failed'
+            if status not in run_report.STATUS_MAP:
+                continue
+            items.append({
+                'receipt_id': row['id'],
+                'account': row['platform_account_id'],
+                'course': row['course_id'],
+                'homework_id': row['homework_id'],
+                'level_id': row['task_id'],
+                'title': titles.get(row['task_id'], row['task_id']),
+                'old_score': row['old_score'],
+                'new_score': row['new_score'],
+                'content_score': row['content_score'],
+                'registered_score': row['registered_score'],
+                'attempts': row['attempts'],
+                'status': status,
+                'reason': row.get('error') or '未记录原因',
+                'started_at': row['submitted_at'],
+                'finished_at': row['submitted_at'],
+                'verification': ([
+                    '平台回读：新分 %s（内容分 %s，登记分未知）' % (
+                        row['new_score'], row['content_score'])]
+                    if status == 'passed' else []),
+            })
+        results = [run_report.render_result_json(item) for item in items]
+        out_dir = self.database.parent / 'runs' / owner / run_date
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / 'result.json').write_text(
+            json.dumps(results, ensure_ascii=False, indent=2),
+            encoding='utf-8')
+        (out_dir / 'REPORT.md').write_text(
+            run_report.render_report_md({
+                'run_date': run_date, 'account': owner,
+                'items': items}),
+            encoding='utf-8')
+        return {'run_date': run_date, 'count': len(results)}
+
+    def latest_educoder_run_report(self, owner):
+        """Latest run report for this owner (result.json + REPORT.md)."""
+        import json
+        runs_dir = self.database.parent / 'runs' / owner
+        if not runs_dir.is_dir():
+            return {'run_date': None, 'items': [], 'report_md': None}
+        dates = sorted(p.name for p in runs_dir.iterdir() if p.is_dir())
+        if not dates:
+            return {'run_date': None, 'items': [], 'report_md': None}
+        latest = runs_dir / dates[-1]
+        result_path = latest / 'result.json'
+        report_path = latest / 'REPORT.md'
+        items = []
+        if result_path.is_file():
+            items = json.loads(result_path.read_text(encoding='utf-8'))
+        report_md = (report_path.read_text(encoding='utf-8')
+                     if report_path.is_file() else None)
+        return {'run_date': dates[-1], 'items': items,
+                'report_md': report_md}
+
+    # P2 server: catalog refresh (background) and batch spool. ------
+    def _resolve_educoder_source(self, platform_account_id):
+        """Resolve the live source for one platform account."""
+        source = self.educoder_source
+        if source is None:
+            raise RuntimeError('提交来源未配置')
+        if hasattr(source, 'for_account'):
+            return source.for_account(platform_account_id)
+        return source
+
+    def refresh_educoder_catalog(self, owner, platform_account_id):
+        """Start a background read-only catalog scan for one account.
+
+        The scan walks course -> homework -> task chains and may take
+        a minute; it runs in a daemon thread and never blocks the
+        panel. Returns the current refresh state immediately.
+        """
+        with self.control_lock:
+            state = self.educoder_refresh.get(owner)
+            if state is not None and state['state'] == 'running':
+                return state
+            state = {'state': 'running', 'started_at': now(),
+                     'finished_at': None, 'error': None, 'report': None}
+            self.educoder_refresh[owner] = state
+
+        def run():
+            try:
+                import educoder_catalog
+                source = self._resolve_educoder_source(platform_account_id)
+                catalog, report = educoder_catalog.scan_catalog(
+                    source, platform_account_id)
+                self.set_educoder_catalog(owner, catalog)
+                state.update(state='done', finished_at=now(), report=report)
+            except Exception as exc:  # reported, never raised to the panel
+                state.update(state='failed', finished_at=now(),
+                             error=str(exc)[:300])
+
+        threading.Thread(target=run, daemon=True).start()
+        return state
+
+    def educoder_refresh_status(self, owner):
+        return self.educoder_refresh.get(
+            owner, {'state': 'idle', 'started_at': None,
+                    'finished_at': None, 'error': None, 'report': None})
+
+    def enqueue_educoder_batch(self, owner, platform_account_id, task_ids):
+        """Enqueue a batch of selected tasks into the pilot spool.
+
+        Server-side preview decides what is executable; full tasks
+        are skipped and blocked tasks reported, never enqueued. The
+        spool is the pilot's own table -- handoff to the DSH plugin
+        happens separately (see the table comment in __init__).
+        """
+        if not isinstance(task_ids, list) or not all(
+                isinstance(task_id, str) for task_id in task_ids):
+            raise ValueError('task_ids must be a list of strings')
+        with closing(self.connect()) as db:
+            account = db.execute(
+                'SELECT 1 FROM platform_accounts WHERE owner=? AND platform_account_id=?',
+                (owner, platform_account_id)).fetchone()
+        if account is None:
+            raise PermissionError('平台账号不属于当前站点身份')
+        preview = self.educoder_preview(owner, task_ids)
+        queued = []
+        tasks = {task.task_id: task for task in
+                 educoder_adapter.flatten_tasks(self.educoder_catalog(owner))}
+        with closing(self.connect()) as db, db:
+            for task_id in preview['executable_ids']:
+                task = tasks[task_id]
+                cursor = db.execute(
+                    'INSERT OR IGNORE INTO educoder_queue (id,owner,'
+                    'platform_account_id,task_id,homework_id,course_id,'
+                    'status,created_at,kind) VALUES (?,?,?,?,?,?,?,?,?)',
+                    (secrets.token_hex(16), owner, platform_account_id,
+                     task_id, task.homework_id, task.course_id,
+                     'queued', now(), task.kind))
+                if cursor.rowcount:
+                    queued.append(task_id)
+        return dict(preview, queued_ids=queued,
+                    queued_count=len(queued))
+
+    def educoder_queue(self, owner):
+        with closing(self.connect()) as db:
+            return [dict(row) for row in db.execute(
+                'SELECT id,owner,platform_account_id,task_id,homework_id,'
+                'course_id,status,created_at,handed_off_at,receipt_id,error,kind '
+                'FROM educoder_queue WHERE owner=? '
+                'ORDER BY created_at DESC LIMIT 50',
+                (owner,)).fetchall()]
 
     def sms_code(self, phone, code):
         return hmac.digest(self.sms_secret, (phone + ':' + code).encode(), 'sha256').hex()
@@ -717,6 +966,12 @@ class Handler(BaseHTTPRequestHandler):
                 # math is client-side this round; no enqueue, no execution.
                 'educoder': pilot.educoder_view(owner),
             })
+        if self.path == '/api/educoder/refresh':
+            return self.reply(200, pilot.educoder_refresh_status(owner))
+        if self.path == '/api/educoder/queue':
+            return self.reply(200, pilot.educoder_queue(owner))
+        if self.path == '/api/educoder/latest_report':
+            return self.reply(200, pilot.latest_educoder_run_report(owner))
         job_path = re.fullmatch(r'/api/jobs/([a-f0-9]{32})', self.path)
         if job_path:
             jobs = pilot.jobs(owner, job_path[1])
@@ -830,16 +1085,41 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, pilot.educoder_preview(owner, task_ids))
             except ValueError as exc:
                 return self.reply(400, {'error': str(exc)})
+        if self.path == '/api/educoder/refresh':
+            platform_account_id = body.get('platform_account_id')
+            if not isinstance(platform_account_id, str) or not platform_account_id:
+                return self.reply(400, {'error': '提交参数格式不正确'})
+            try:
+                state = pilot.refresh_educoder_catalog(owner, platform_account_id)
+            except (PermissionError, RuntimeError, ValueError) as exc:
+                return self.reply(400, {'error': str(exc)})
+            return self.reply(202, state)
+        if self.path == '/api/educoder/enqueue':
+            platform_account_id, task_ids = (
+                body.get('platform_account_id'), body.get('task_ids'))
+            if (not isinstance(platform_account_id, str) or not platform_account_id
+                    or not isinstance(task_ids, list)):
+                return self.reply(400, {'error': '提交参数格式不正确'})
+            try:
+                result = pilot.enqueue_educoder_batch(
+                    owner, platform_account_id, task_ids)
+            except PermissionError as exc:
+                return self.reply(403, {'error': str(exc)})
+            except ValueError as exc:
+                return self.reply(400, {'error': str(exc)})
+            return self.reply(202, result)
         if self.path == '/api/educoder/submit':
-            platform_account_id, task_id, code = (
-                body.get('platform_account_id'), body.get('task_id'), body.get('code'))
+            platform_account_id, task_id, code, answers = (
+                body.get('platform_account_id'), body.get('task_id'),
+                body.get('code', ''), body.get('answers'))
             if (not isinstance(platform_account_id, str) or not platform_account_id
                     or not isinstance(task_id, str) or not task_id
-                    or not isinstance(code, str)):
+                    or not isinstance(code, str)
+                    or (answers is not None and not isinstance(answers, list))):
                 return self.reply(400, {'error': '提交参数格式不正确'})
             try:
                 receipt = pilot.submit_educoder_task(
-                    owner, platform_account_id, task_id, code)
+                    owner, platform_account_id, task_id, code, answers=answers)
             except PermissionError as exc:
                 return self.reply(403, {'error': str(exc)})
             except ValueError as exc:
@@ -860,6 +1140,31 @@ def main():
     with ThreadingHTTPServer(('127.0.0.1', 13089), Handler) as web:
         web.pilot = Pilot(Path(os.environ['STATE_DIRECTORY']) / 'jobs.sqlite',
                           credentials, 13090, relay_token, sms)
+        # P2 server: live Educoder source (opt-in). With
+        # EDUCODER_LIVE_SOURCE=1 the pilot resolves one live source
+        # per platform account from the platform_accounts registry;
+        # passwords come from the encrypted vault (master key via
+        # LoadCredential educoder-master-key), never from code.
+        if os.environ.get('EDUCODER_LIVE_SOURCE') == '1':
+            from educoder_source import LiveEducoderSourceFactory
+            from educoder_vault import Vault, load_key
+            state_dir = Path(os.environ['STATE_DIRECTORY'])
+            key = load_key()
+            vault = Vault(state_dir / 'educoder_vault.sqlite', key) \
+                if key is not None else None
+
+            def resolve_account(account_id):
+                row = web.pilot.platform_account_by_id(account_id)
+                if row is None:
+                    raise ValueError('平台账号未登记')
+                # LiveEducoderSourceFactory.for_account unpacks a
+                # 3-tuple (login_state_dir, login, phone). login/phone
+                # are stored by the source but unused for login (the
+                # vault supplies the login name); return None for both.
+                return row['login_state_dir'], None, None
+
+            web.pilot.educoder_source = LiveEducoderSourceFactory(
+                resolve_account, vault=vault)
         web.serve_forever()
 
 

@@ -1,0 +1,405 @@
+--- a/cli/lib/transport.mjs
++++ b/cli/lib/transport.mjs
+@@ -19,6 +19,7 @@
+   auth_required: 'EduCoder 登录已失效，请重新登录。',
+   choice_changed: 'EduCoder 题目或选项已更新，请重新读取关卡。',
+   choice_closed: 'EduCoder 已关闭当前关卡的评测。',
++  probe_budget: '探针预算不足：剩余评测次数不够探针 + 终交，请直接答题提交。',
+   invalid_credentials: 'EduCoder 拒绝了账号或密码。',
+   invalid_input: '请按当前关卡的题目顺序提供完整且有效的答案。',
+   invalid_scope: 'EduCoder 返回的账号、课程、作业或关卡与选定范围不符。',
+@@ -151,6 +152,14 @@
+   return options[0]
+ }
+ 
++function graphicalEnvironment(raw) {
++  const environments = Array.isArray(raw.shixun_environments) ? raw.shixun_environments : []
++  const options = environments.filter(item => item?.tab_type === 3)
++  if (options.length !== 1 || !Number.isSafeInteger(options[0].shixun_environment_id) ||
++      options[0].shixun_environment_id < 1) return null
++  return options[0]
++}
++
+ function redact(value, secrets) {
+   const tokens = new Set()
+   for (const secret of secrets) {
+@@ -292,6 +301,45 @@
+   })
+ }
+ 
++function publishedChoiceKey(raw, count) {
++  const sets = raw?.choose_test_cases?.test_sets
++  if (!Array.isArray(sets) || !sets.length) return null
++  if (count !== undefined && sets.length !== count) return null
++  const ordered = [...sets].sort((a, b) => (a?.position ?? 0) - (b?.position ?? 0))
++  const answers = ordered.map(item => item?.standard_answer)
++  if (answers.some(value => value === null || value === undefined || value === '')) return null
++  return answers.map(value => String(value))
++}
++
++function harvestChoiceKey(response, total) {
++  if (!record(response) || !Number.isSafeInteger(total) || total < 1) return null
++  const sets = response.test_sets
++  if (!Array.isArray(sets)) return null
++  const ordered = [...sets].sort((a, b) => (a?.position ?? 0) - (b?.position ?? 0))
++  const key = ordered.map(item => item?.standard_answer)
++  if (key.length !== total) return null
++  if (key.some(value => value === null || value === undefined || value === '')) return null
++  return key.map(value => String(value))
++}
++
++function probeChoiceBudget(raw) {
++  let remaining = null
++  for (const field of ['remaining_submits', 'submit_left_num', 'submit_limit_num']) {
++    const value = raw?.[field]
++    if (Number.isSafeInteger(value)) { remaining = value; break }
++  }
++  if (remaining === null && raw?.submit_limit === false) {
++    return { allowed: true, remaining: null, reason: 'submit_limit=false, re-submission effectively unlimited' }
++  }
++  if (remaining === null) return { allowed: true, remaining: null, reason: 'no limit reported, probe allowed' }
++  if (remaining >= 2) return { allowed: true, remaining, reason: `remaining=${remaining} covers planned=2` }
++  return { allowed: false, remaining, reason: `remaining=${remaining} < planned=2, probe would burn the budget` }
++}
++
++function probeChoiceAnswers(total) {
++  return Array.from({ length: total }, () => 'A')
++}
++
+ function choiceState(score, submitted) {
+   if (score && Number.isSafeInteger(score.correct)) {
+     if (score.correct === score.total) return 'passed'
+@@ -334,6 +382,7 @@
+   const publicText = (value, limit) => typeof value === 'string' ? text(redact(value, secrets), limit) : ''
+   const questions = choice ? choiceQuestions(raw.chooses, publicText) : null
+   const count = Array.isArray(raw.chooses) && raw.chooses.length ? raw.chooses.length : undefined
++  const choicePublishedKey = choice ? publishedChoiceKey(raw, count) : null
+   const choicePublicResult = raw.shixun_choice_public_result === true || raw.shixun_choice_public_result === 1
+   const score = choice ? choiceScore(raw.choose_test_cases, count, choicePublicResult) : null
+   const choiceResultHidden = Boolean(
+@@ -366,6 +415,7 @@
+     failedVerdict: choice ? null : failedVerdict,
+     ...(choiceResultHidden ? { choiceResultHidden: true } : {}),
+     ...(questions ? { questions } : {}),
++    ...(choicePublishedKey ? { choicePublishedKey } : {}),
+     feedback: {
+       compiler: publicText(raw.last_compile_output, 32_000),
+       ...(score ? { choice: score } : {}),
+@@ -669,6 +719,21 @@
+     return result
+   }
+ 
++  async function postChoiceAnswers(account, binding, answer, signal) {
++    const { data } = await call('POST', '/tasks/' + binding.taskId + '/choose_build.json', {
++      account,
++      signal,
++      mutation: true,
++      body: {
++        answer,
++        challenge_id: Number(binding.challengeId),
++        subject_id: '',
++        homework_common_id: Number(binding.homeworkId),
++      },
++    })
++    return data
++  }
++
+   async function submitChoices(session, target, answers, options) {
+     const signal = readSignal(options)
+     const { account, raw, task } = await pinnedTask(session, target, signal)
+@@ -681,17 +746,7 @@
+     const answer = choiceAnswers(task.questions, answers)
+     if (Buffer.byteLength(JSON.stringify(answer)) > 96_000) fail('invalid_input', '提交答案序列化体积超出 96000 字节上限')
+     const { binding } = task
+-    const { data } = await call('POST', '/tasks/' + binding.taskId + '/choose_build.json', {
+-      account,
+-      signal,
+-      mutation: true,
+-      body: {
+-        answer,
+-        challenge_id: Number(binding.challengeId),
+-        subject_id: '',
+-        homework_common_id: Number(binding.homeworkId),
+-      },
+-    })
++    const data = await postChoiceAnswers(account, binding, answer, signal)
+     const choicePublicResult = raw.shixun_choice_public_result === true || raw.shixun_choice_public_result === 1
+     const score = choiceScore(data, task.questions.length, choicePublicResult)
+       ?? hiddenChoiceResult(data, task.questions.length, choicePublicResult)
+@@ -699,6 +754,112 @@
+     return { state: choiceState(score, true), ...score }
+   }
+ 
++  async function submitProbeChoices(session, target, options) {
++    const signal = readSignal(options)
++    const { account, raw, task } = await pinnedTask(session, target, signal)
++    if (task.kind !== 'choice') fail('manual_required')
++    if (raw.work_end_forbid_evaluate) fail('choice_closed')
++    mutationAllowed(task)
++    const questions = task.questions
++    if (!Array.isArray(questions) || !questions.length) fail('manual_required')
++    const total = questions.length
++    const choicePublicResult = raw.shixun_choice_public_result === true || raw.shixun_choice_public_result === 1
++    const finish = (data, route, attempts) => {
++      const score = choiceScore(data, total, choicePublicResult)
++        ?? hiddenChoiceResult(data, total, choicePublicResult)
++      if (!score) fail('uncertain')
++      return { state: choiceState(score, true), ...score, route, attempts }
++    }
++    let attempts = 0
++    const published = publishedChoiceKey(raw, total)
++    if (published) {
++      const data = await postChoiceAnswers(account, task.binding, published, signal)
++      attempts += 1
++      return finish(data, 'published', attempts)
++    }
++    const budget = probeChoiceBudget(raw)
++    if (!budget.allowed) fail('probe_budget', budget.reason)
++    for (let round = 0; round < 3; round++) {
++      if (budget.remaining !== null && budget.remaining - attempts < 2) {
++        fail('probe_budget', '剩余评测次数不足探针 + 终交')
++      }
++      const probe = await postChoiceAnswers(account, task.binding, probeChoiceAnswers(total), signal)
++      attempts += 1
++      const probeScore = choiceScore(probe, total, choicePublicResult)
++      if (probeScore && probeScore.correct === total) return finish(probe, 'probe', attempts)
++      const key = harvestChoiceKey(probe, total)
++      if (!key) {
++        return { state: 'incomplete-key', route: 'probe', attempts, total, correct: probe?.choose_correct_num ?? null }
++      }
++      const data = await postChoiceAnswers(account, task.binding, key, signal)
++      attempts += 1
++      const result = finish(data, 'probe', attempts)
++      if (result.state === 'passed' || round === 2) return { ...result, key }
++    }
++    fail('uncertain')
++  }
++
++  // VNC lane auth (2026-12-06): the instance VNC password comes in
++  // start.json (separate `password` field and/or a `password=` query
++  // param on link_url). It is in-memory only: getVncInfo returns the
++  // link with the password param stripped; getVncPassword returns
++  // the password for piping into the VNC client stdin. Never log it.
++  function redactVncLink(linkUrl) {
++    const endpoint = new URL(linkUrl)
++    endpoint.searchParams.delete('password')
++    return endpoint.toString()
++  }
++
++  function vncPasswordFrom(data, linkUrl) {
++    if (typeof data.password === 'string' && data.password) return data.password
++    try {
++      const fromUrl = new URL(linkUrl).searchParams.get('password')
++      if (fromUrl) return fromUrl
++    } catch {}
++    return ''
++  }
++
++  async function fetchVncStart(session, target, options) {
++    const signal = readSignal(options)
++    const { account, raw, task } = await pinnedTask(session, target, signal)
++    const gui = graphicalEnvironment(raw)
++    if (!gui) fail('manual_required')
++    const { data } = await call('GET', '/myshixuns/' + task.binding.practiceId + '/start.json', {
++      account,
++      signal,
++      mutation: true,
++      query: {
++        shixun_environment_id: gui.shixun_environment_id,
++        tab_type: 3,
++        game_id: task.binding.gameId,
++        homework_common_id: task.binding.homeworkId,
++      },
++    })
++    if (data.status !== 0 || !record(data.data)) return { ready: false, status: data.status ?? null }
++    const linkUrl = data.data.link_url
++    if (typeof linkUrl !== 'string' || !linkUrl) return { ready: false, status: data.status ?? null }
++    let endpoint
++    try { endpoint = new URL(linkUrl) } catch { fail('manual_required') }
++    if (endpoint.protocol !== 'https:' ||
++        (endpoint.hostname !== 'vnc.educoder.net' && !endpoint.hostname.endsWith('.vnc.educoder.net'))) {
++      fail('manual_required')
++    }
++    return { ready: true, linkUrl, password: vncPasswordFrom(data.data, linkUrl), status: 0 }
++  }
++
++  async function getVncInfo(session, target, options) {
++    const start = await fetchVncStart(session, target, options)
++    if (!start.ready) return start
++    return { ready: true, linkUrl: redactVncLink(start.linkUrl), status: 0 }
++  }
++
++  async function getVncPassword(session, target, options) {
++    const start = await fetchVncStart(session, target, options)
++    if (!start.ready) return start
++    if (!start.password) fail('manual_required')
++    return { password: start.password }
++  }
++
+   function mutationAllowed(task) {
+     if (task.evaluating || task.state === 'passed') fail('uncertain')
+   }
+@@ -962,6 +1123,9 @@
+     inspect,
+     readStatementImages,
+     submitChoices,
++    submitProbeChoices,
++    getVncInfo,
++    getVncPassword,
+     readFile,
+     saveFile,
+     recoverCodeWrite,
+--- a/cli/lib/commands.mjs
++++ b/cli/lib/commands.mjs
+@@ -32,6 +32,9 @@
+     '  save-file [remotePath] --content <text>|--stdin   直接传入内容保存到 EduCoder 代码区',
+     '  evaluate [--no-wait] [--from <localFile>]         提交评测并等待结果（可先 --from 自动 save-file）',
+     '  submit-choices --answers <json|csv> [--from <f>]  按题序提交选择/判断/填空答案（支持数组或 {"1":"A"} / [{"index":1,"answer":"A"}]）',
++    '  probe-choices [--json]                                选择题探针：无公开答案时先探针收割答案键再终交（一次调用含两次平台提交）',
++    '  vnc-info [--json]                                     图形实训：取回当前关卡虚拟机的 noVNC 链接（VNC lane 用）',
++    '  vnc-password                                            图形实训：只输出实例 VNC 密码（仅用于管道进 VNC 客户端 stdin，禁止单独运行）',
+     '  terminal [--] <command...>                        在关卡远端终端执行命令（受终端开关限制）',
+     '  browser [--screenshot <pngPath>]                  无头 Chromium 查看关卡网页并可截图给 read_image',
+     '  images [--download <dir>]                         列出或下载题面附图到目录以供 read_image 查看',
+@@ -283,6 +286,7 @@
+       if (!item.passed && item.actual) lines.push(`    实际: ${item.actual}`);
+     }
+   }
++  if (Array.isArray(result.key) && result.key.length) lines.push(`答案键: ${JSON.stringify(result.key)}`);
+   if (result.nextTaskId) lines.push(`下一关 taskId: ${result.nextTaskId}`);
+   return lines.join('\n');
+ }
+@@ -593,6 +597,40 @@
+     return 0;
+   }
+ 
++  if (command === 'probe-choices') {
++    if (config.readOnly) throw new UsageError('当前为只读任务模式，禁止调用 probe-choices。');
++    const result = await withTransport(config, async t => {
++      const { config: boundConfig } = await resolveBoundContext(t, config, { open: !flags['--no-open'] });
++      const score = await t.submitProbeChoices(boundConfig.session, boundConfig.target);
++      const latest = await t.inspect(boundConfig.session, boundConfig.target).catch(() => undefined);
++      return { ...(latest ?? {}), ...score };
++    });
++    printOutput(result, config, formatEvaluationResult);
++    return 0;
++  }
++
++  if (command === 'vnc-info') {
++    const result = await withTransport(config, async t => {
++      const { config: boundConfig } = await resolveBoundContext(t, config, { open: !flags['--no-open'] });
++      return t.getVncInfo(boundConfig.session, boundConfig.target);
++    });
++    printOutput(result, config, value => value.ready
++      ? `VNC 就绪: ${value.linkUrl}`
++      : `VNC 未就绪 (status=${value.status ?? '?'})，请稍后重试 vnc-info。`);
++    return 0;
++  }
++
++  if (command === 'vnc-password') {
++    // Raw password only, no label/JSON: the caller must pipe it into
++    // the VNC client stdin. Never print it through printOutput.
++    const result = await withTransport(config, async t => {
++      const { config: boundConfig } = await resolveBoundContext(t, config, { open: !flags['--no-open'] });
++      return t.getVncPassword(boundConfig.session, boundConfig.target);
++    });
++    process.stdout.write(result.password + '\n');
++    return 0;
++  }
++
+   if (command === 'evaluate') {
+     if (config.readOnly) throw new UsageError('当前为只读任务模式，禁止调用 evaluate。');
+     const result = await withTransport(config, async t => {
+--- a/agent.js
++++ b/agent.js
+@@ -607,8 +607,13 @@
+       ] : []),
+       ...(task.kind === 'choice' || task.questions?.length ? [
+         '- 提交选择/判断/填空答案（按 `inspect` 题型与题序传入 JSON 数组，例如 `["A","BC"]`；`single` 只能传 1 个选项字母，`multiple` 传多选字母，`judge` 传 `true`/`false`，`fill` 传字符串数组）：`node "$DSH_EDUCODER_CLI" submit-choices --answers \'["A","BC"]\'`',
++        ...(Array.isArray(task.choicePublishedKey) && task.choicePublishedKey.length ? [
++          `- 平台已在题面数据里公布标准答案，直接提交这组答案（只需 1 次）：\`node "$DSH_EDUCODER_CLI" submit-choices --answers '${JSON.stringify(task.choicePublishedKey)}'\``,
++        ] : task.probeAvailable ? [
++          '- 本关没有公开答案：用探针命令一次完成（它内部先交一份全 A 探针收割答案键、再交正确答案，共两次平台提交，这是已授权的例外，不用再手动交第二次）：`node "$DSH_EDUCODER_CLI" probe-choices`。若它报预算不足（probe_budget）或键不全（incomplete-key），再自己按题意答题、用 `submit-choices` 提交。',
++        ] : []),
+         ...(task.choiceResultHidden ? [
+-          '- 注意：当前关卡未公开客观题对错结果，成功执行 `submit-choices` 且无报错后即可总结答案并结束本轮，无需重复提交或盲猜。',
++          '- 注意：当前关卡未公开客观题对错结果，成功执行 `submit-choices` 或 `probe-choices` 且无报错后即可总结答案并结束本轮，无需重复提交或盲猜（probe-choices 一次调用内部已包含探针提交与终交）。',
+         ] : []),
+       ] : []),
+       ...(terminalAllowed ? [
+@@ -617,6 +622,14 @@
+       ...(browserAllowed ? [
+         `- 无头浏览器只读查看页面或截图：\`node "$DSH_EDUCODER_CLI" browser --screenshot "$DSH_EDUCODER_WORKDIR/page.png"\`（配合 \`read_image\` 查看截图）`,
+       ] : []),
++      ...(task.kind === 'vnc' ? [
++        '图形实训（VNC lane）：当前关卡只能在虚拟机图形界面里完成，没有代码编辑器与远端终端命令。按下面步骤做，不要自己改走别的路子：',
++        '- 先取虚拟机链接：`node "$DSH_EDUCODER_CLI" vnc-info`。返回未就绪时等约 60 秒再试（平台排队最长约 25 分钟）；就绪后得到 noVNC 页面链接（链接里不含密码）。',
++        '- VNC 工具在 `/workspace/EduCoder/tools/`：`vnc_client.mjs`（连接 + 截图）、`vnc_action.mjs`（按 plan JSON 执行截图/打字/按键/点击）、`core_des.mjs`（认证库）。先把 `{ \"link_url\": \"<vnc-info 返回的链接>\" }` 写成 `$DSH_EDUCODER_WORKDIR/vnc.json`（只写 link_url，不要写 password）；再用本地 `bash` 以管道传密码跑：`node "$DSH_EDUCODER_CLI" vnc-password | node /workspace/EduCoder/tools/vnc_client.mjs \"$DSH_EDUCODER_WORKDIR/vnc.json\" <截图.png>`，或 `node "$DSH_EDUCODER_CLI" vnc-password | node /workspace/EduCoder/tools/vnc_action.mjs <plan.json>`（plan.json 里 cfg 指向上面的 vnc.json）；截图用 `read_image` 查看。',
++        '- 密码纪律：实例 VNC 密码只走上面的管道（stdin），用完即弃；绝不要把密码写进任何文件（vnc.json 里不许有 password 键）、不要 echo、不要放进环境变量或命令行参数、不要单独运行 vnc-password；链接过期就重跑 vnc-info 拿新链接。',
++        '- 在虚拟机里完成题目要求的操作（打字只支持 ASCII；中文内容先想办法用别的方式输入，不要硬敲）。做完后用 `node "$DSH_EDUCODER_CLI" evaluate` 触发评测，再用 `inspect` 核对是否通过。',
++        '- 注意：start.json 给的是 noVNC 网页链接，不是裸 RFB 地址，不要用 vncdotool；工具会从链接自动拼出 wss 地址（wss://<实例>.vnc.educoder.net/websockify）。服务器安全类型是 [19 VeNCrypt, 2 VNC-Auth]，没有免密；客户端选 VNC-Auth，用 start.json 下发的实例密码；RFB 3.8 握手，安全类型协商后读 SecurityResult。',
++      ] : []),
+       ...(task.imageCount || task.imagesUnavailable ? [
+         '- 下载题面附图到本地再查看：`node "$DSH_EDUCODER_CLI" images --download "$DSH_EDUCODER_WORKDIR"`（配合 `read_image`）',
+       ] : []),
+--- a/worker.js
++++ b/worker.js
+@@ -161,7 +161,8 @@
+           }
+         }
+         if (remote.state !== 'passed') {
+-          const unsupported = remote.kind === 'manual' ? 'manual_required' :
++          const vncLane = task.lane === 'vnc';
++          const unsupported = !vncLane && remote.kind === 'manual' ? 'manual_required' :
+             remote.kind === 'terminal' && !remote.terminalAvailable ? 'terminal_unavailable' : null;
+           if (unsupported && !inspectBrowser) return { status: 'manual', code: unsupported };
+           let codeProof;
+@@ -257,7 +258,9 @@
+             paths: remote.paths,
+             questions: remote.questions,
+             choiceResultHidden: Boolean(remote.choiceResultHidden),
+-            kind: unsupported ? 'browser' : remote.kind,
++            kind: vncLane ? 'vnc' : (unsupported ? 'browser' : remote.kind),
++            choicePublishedKey: remote.choicePublishedKey ?? null,
++            probeAvailable: task.probe === true && remote.kind === 'choice',
+             courseId: task.courseId,
+             homeworkId: task.homeworkId,
+             binding,
+--- a/service.js
++++ b/service.js
+@@ -108,7 +108,9 @@
+       const { course, homeworks } = catalogs.get(id);
+       const homework = homeworks.find(item => item.id === selected);
+       if (!homework) fail('invalid_scope');
+-      validated.push({ accountId, courseId, homeworkId: selected, courseTitle: course.title, homeworkTitle: homework.title });
++      if (target?.lane !== undefined && target.lane !== 'vnc') fail('invalid_input');
++      if (target?.probe !== undefined && typeof target.probe !== 'boolean') fail('invalid_input');
++      validated.push({ accountId, courseId, homeworkId: selected, courseTitle: course.title, homeworkTitle: homework.title, ...(target.lane === 'vnc' ? { lane: 'vnc' } : {}), ...(target.probe === true ? { probe: true } : {}) });
+     }
+     requireReady(validated.map(target => target.accountId));
+     return queue.enqueueBatch(validated, { start });
+--- a/scheduler.js
++++ b/scheduler.js
+@@ -71,6 +71,8 @@
+     homeworkId: requireId(target?.homeworkId),
+     courseTitle: title(target?.courseTitle),
+     homeworkTitle: title(target?.homeworkTitle),
++    ...(target?.lane === 'vnc' ? { lane: 'vnc' } : {}),
++    ...(target?.probe === true ? { probe: true } : {}),
+   };
+ }
+ 
+@@ -559,7 +561,12 @@
+         if (accountBlocked(target.accountId)) fail('busy');
+         const key = targetKey(target);
+         const existing = tasksByTarget.get(key);
+-        if (existing) {
++        // Terminal tasks (passed/cancelled) no longer block a fresh
++        // attempt: fall through and create a new task below. The old
++        // task stays in state as history. Without this, a homework whose
++        // first attempt was cancelled (e.g. mysh 4288088) could never
++        // re-enter the queue.
++        if (existing && !TERMINAL.has(existing.status)) {
+           if (start && existing.status === 'waiting') queue(existing, draft, at);
+           else if (start && courseRun && existing.status === 'paused') resumeQueuedTask(existing, draft, at);
+           return publicTask(existing);

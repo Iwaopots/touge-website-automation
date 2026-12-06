@@ -1,0 +1,74 @@
+--- a/tools/vnc_client.mjs
++++ b/tools/vnc_client.mjs
+@@ -28,7 +28,11 @@
+     let v = await this.readExact(12);
+     const version = v.toString('ascii').trim();
+     if(!version.startsWith('RFB ')) throw new Error('bad version '+version);
+-    this.version = parseFloat(version.slice(4));
++    const vm = version.match(/^RFB (\d{3})\.(\d{3})$/);
++    if (!vm) throw new Error('bad version ' + version);
++    this.versionMajor = parseInt(vm[1], 10);
++    this.versionMinor = parseInt(vm[2], 10);
++    this.version = this.versionMajor + this.versionMinor / 1000;
+     this.send(Buffer.from('RFB 003.008\n','ascii'));
+     const ntypes = (await this.readExact(1))[0];
+     if(ntypes===0){ const reason = await this.readExact(4); const len=reason.readUInt32BE(0); const msg=await this.readExact(len); throw new Error('security fail '+msg.toString()); }
+@@ -38,13 +42,14 @@
+     else if(types.includes(1)) chosen=1;
+     else if(types.includes(2)) chosen=2;
+     else throw new Error('no supported security '+types.join(','));
++    if (chosen === 2 && !this.password) throw new Error('VNC auth required but no password supplied (pipe it via stdin: vnc-password | vnc_client.mjs ...)');
+     this.send(Buffer.from([chosen]));
+     if(chosen===2){
+       const challenge = await this.readExact(16);
+       this.send(vncEncrypt(challenge, this.password));
+       const result = await this.readExact(4);
+       if(result.readUInt32BE(0)!==0){ const reason = await this.readExact(4).catch(()=>Buffer.alloc(0)); const len=reason.length===4?reason.readUInt32BE(0):0; const msg=len?await this.readExact(len):Buffer.alloc(0); throw new Error('auth failed '+msg.toString()); }
+-    } else if(this.version>=3.8){
++    } else if(this.versionMajor > 3 || (this.versionMajor === 3 && this.versionMinor >= 8)){
+       const result = await this.readExact(4);
+       if(result.readUInt32BE(0)!==0) throw new Error('security result failed');
+     }
+@@ -163,21 +168,38 @@
+   close(){ try{this.ws.close();}catch{} }
+ }
+ 
++function wsFromLink(linkUrl){
++  const u=new URL(decodeURIComponent(linkUrl));
++  const path=u.searchParams.get('path')||'websockify';
++  return `${u.protocol==='https:'?'wss':'ws'}://${u.host}/${path}`;
++}
++
+ function loadConfig(){
+   const cfg=JSON.parse(readFileSync(new URL('./vnc.json',import.meta.url)));
+   const link=decodeURIComponent(cfg.link_url);
+   const u=new URL(link);
+   const password=u.searchParams.get('password')||'';
+-  const path=u.searchParams.get('path')||'websockify';
+-  const ws=`${u.protocol==='https:'?'wss':'ws'}://${u.host}/${path}`;
++  const ws=wsFromLink(cfg.link_url);
+   return {ws,password,raw:cfg};
+ }
+ 
+-export async function open(cfgPath){
++async function readPasswordStdin(){
++  // Password arrives only via a pipe (vnc-password | vnc_client.mjs).
++  // Never from argv/env/file. TTY stdin means no pipe: return '' at once.
++  if (process.stdin.isTTY) return '';
++  const chunks = [];
++  for await (const chunk of process.stdin) chunks.push(chunk);
++  return Buffer.concat(chunks).toString('utf-8').trim();
++}
++
++export async function open(cfgPath, passwordOverride){
+   let cfg;
+   if(cfgPath){ cfg=JSON.parse(readFileSync(cfgPath)); }
+   else cfg=loadConfig();
+-  const v=new Vnc(cfg.ws,cfg.password);
++  let password = passwordOverride ?? cfg.password ?? '';
++  if(!password) password = await readPasswordStdin();
++  const ws = cfg.ws || (cfg.link_url ? wsFromLink(cfg.link_url) : undefined);
++  const v=new Vnc(ws,password);
+   await v.connect();
+   return v;
+ }
